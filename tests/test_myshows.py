@@ -1,176 +1,110 @@
 import asyncio
-from datetime import datetime, timezone
-from types import SimpleNamespace as Obj
+from datetime import date, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import pytest
-from cryptography.fernet import Fernet
-
+from rssbot import bot as bot_module
 from rssbot.config import Settings
-from rssbot.db import MyShowsConnection, MyShowsProgress, init_engine, session_scope
-from rssbot.myshows import Episode, MyShows, MyShowsAPI, RejectedToken, TokenStorageError
+from rssbot.db import CardEntry, Feed, User, init_engine, session_scope
+from rssbot.myshows import (
+    Episode,
+    MyShowsAuthError,
+    MyShowsClient,
+    MyShowsError,
+    RPC_URL,
+    SESSION_URL,
+)
+from rssbot.scheduler import BotScheduler
 
 
-AIRED = datetime(2000, 1, 1, tzinfo=timezone.utc)
-SHOW = {"show": {"id": 50, "title": "A & B"}, "watchStatus": "watching", "watchedEpisodes": 0}
-EPISODES = [Episode(i, 1, i, f"Name {i}", AIRED) for i in range(1, 4)]
-
-
-@pytest.fixture
-def integration(tmp_path):
-    init_engine(tmp_path / "bot.sqlite")
-    send = AsyncMock(side_effect=[Obj(message_id=i) for i in range(10, 50)])
-    bot = Obj(send_message=send, edit_message_reply_markup=AsyncMock())
-    settings = Settings(
-        TELEGRAM_BOT_TOKEN="123456:TEST_ONLY_NO_NETWORK",
-        MYSHOWS_TOKEN_KEY=Fernet.generate_key().decode(),
-        ALLOWED_CHAT_IDS="",
-        DB_PATH=tmp_path / "bot.sqlite",
-    )
-    service = MyShows(bot, settings)
-    service.api = Obj(
-        watching=AsyncMock(return_value=[SHOW]),
-        recent_watches=AsyncMock(return_value=set()),
-        episodes=AsyncMock(return_value=EPISODES),
-        check=AsyncMock(),
-        mark=AsyncMock(),
-    )
-    return service
-
-
-def message(chat_id=100, message_id=1, **attrs):
-    return Obj(chat=Obj(id=chat_id, type="private"), from_user=Obj(id=chat_id),
-               answer=AsyncMock(), delete=AsyncMock(), message_id=message_id, **attrs)
-
-
-def test_one_card_at_a_time_and_remote_failure_is_retryable(integration):
-    service = integration
-    token = "test-scrobble-token"
-
-    async def scenario():
-        await service.connect(message(), "viewer")
-        await service.sync(100)
-        assert service.bot.send_message.await_count == 1
-        assert "A &amp; B · S01E01" in service.bot.send_message.call_args.args[1]
-
-        await service.save_token(message(), token)
-        with session_scope() as session:
-            connection = session.get(MyShowsConnection, 100)
-            assert token not in connection.token
-            assert session.get(MyShowsConnection, 101) is None
-        service.api.check.assert_awaited_once_with(token)
-
-        service.api.mark.side_effect = RejectedToken
-        with pytest.raises(RejectedToken):
-            await service.mark_watched(message(message_id=10), connection, 50, 1)
-        with session_scope() as session:
-            assert session.get(MyShowsProgress, (100, 50)).notified_id == 1
-
-        service.api.mark.side_effect = None
-        await service.mark_watched(message(message_id=10), connection, 50, 1)
-        assert service.api.mark.call_args.args == (token, 50, EPISODES[0])
-        assert "S01E02" in service.bot.send_message.call_args.args[1]
-        await service.mark_watched(message(message_id=10), connection, 50, 1)
-        assert service.api.mark.await_count == 2
-        assert service.bot.send_message.await_count == 2
-
-        await service.apply_button(message(), "disconnect", [])
-        with session_scope() as session:
-            assert session.get(MyShowsConnection, 100) is None
-            assert session.get(MyShowsProgress, (100, 50)) is None
-
-    asyncio.run(scenario())
-
-
-def test_suggests_next_but_waits_for_initial_confirmation(integration):
-    service = integration
-    service.api.watching.return_value = [{**SHOW, "watchedEpisodes": 2}]
-    service.api.recent_watches.return_value = {2}
-
-    async def scenario():
-        await service.connect(message(), "viewer")
-        await service.poll()
-        assert service.bot.send_message.await_count == 1
-        buttons = service.bot.send_message.call_args.kwargs["reply_markup"].inline_keyboard
-        assert buttons[0][0].text == "Продолжить с S01E03"
-        await service.apply_button(message(message_id=9), "start", ["50", "1", "3"])
-        assert service.bot.send_message.await_count == 1
-        await service.apply_button(message(message_id=10), "start", ["50", "1", "3"])
-        assert service.bot.send_message.await_count == 2
-        assert "S01E03" in service.bot.send_message.call_args.args[1]
-
-    asyncio.run(scenario())
-
-
-def test_only_reply_from_the_owner_consumes_token_prompt(integration):
-    service = integration
-
-    async def scenario():
-        await service.connect(message(), "viewer")
-        origin = message()
-        origin.answer.return_value = Obj(message_id=99)
-        await service.apply_button(origin, "token", [])
-        reply = Obj(message_id=99)
-        wrong_chat = message(chat_id=101, text="token", reply_to_message=reply)
-        assert not await service.is_reply(wrong_chat)
-        supplied = message(text="my-test-token", reply_to_message=reply)
-        await service.reply(supplied)
-        supplied.delete.assert_awaited_once()
-        service.api.check.assert_awaited_once_with("my-test-token")
-        assert not await service.is_reply(supplied)
-
-    asyncio.run(scenario())
-
-
-def test_scrobble_payload_and_catalog_filters():
-    api = MyShowsAPI()
-    api.request = AsyncMock(return_value={
-        "action": "scrobble", "match": "exact", "objectType": "episode", "objectId": 2,
-    })
-    asyncio.run(api.mark("token", 50, EPISODES[1]))
-    _, call = api.request.call_args
-    assert call["token"] == "token"
-    assert call["payload"]["show"]["ids"]["myshowsId"] == "50"
-    assert call["payload"]["episode"]["ids"]["myshowsId"] == "2"
-
-    api.rpc = AsyncMock(return_value={"episodes": [
-        {"id": 100, "title": "Special", "seasonNumber": 1, "episodeNumber": 0, "isSpecial": True},
-        {"id": 2, "title": "Regular", "seasonNumber": 1, "episodeNumber": 2,
-         "isSpecial": False, "airDate": "2000-01-01T00:00:00+0300"},
-    ]})
-    episodes = asyncio.run(api.episodes(50))
-    assert [episode.id for episode in episodes] == [2]
-    assert episodes[0].aired_at is not None
-
-
-def test_automatically_created_key_survives_restart(integration):
-    service = integration
-    service.configured_key = None
-    assert not service.key_path.exists()
-
-    async def save():
-        await service.connect(message(), "viewer")
-        service.api.check.side_effect = RejectedToken
-        with pytest.raises(RejectedToken):
-            await service.save_token(message(), "bad-token")
-        assert not service.key_path.exists()
-        service.api.check.side_effect = None
-        await service.save_token(message(), "good-token")
-
-    asyncio.run(save())
-    assert service.key_path.stat().st_mode & 0o777 == 0o600
-    original = service.key_path.read_bytes()
-    restarted = MyShows(service.bot, Settings(
-        TELEGRAM_BOT_TOKEN="123456:TEST_ONLY_NO_NETWORK",
-        MYSHOWS_TOKEN_KEY=None,
-        DB_PATH=service.key_path.parent / "bot.sqlite",
+def test_session_login_refresh_and_watch_request(monkeypatch):
+    client = MyShowsClient(Settings(
+        MYSHOWS_CHAT_ID=123, MYSHOWS_LOGIN="test", MYSHOWS_PASSWORD="test-only",
     ))
-    with session_scope() as session:
-        token = session.get(MyShowsConnection, 100).token
-    assert restarted.token_cipher().decrypt(token.encode()) == b"good-token"
-    assert service.key_path.read_bytes() == original
+    post = AsyncMock(side_effect=[
+        {"token": "expired"},
+        MyShowsAuthError("expired"),
+        {"token": "fresh"},
+        {"result": [{
+            "show": {"id": 5, "title": "Тест"},
+            "episode": {"id": 8, "seasonNumber": 2, "episodeNumber": 1, "airDate": "02.12.2026"},
+        }]},
+        {"result": True},
+    ])
+    monkeypatch.setattr(client, "_post", post)
 
-    service.key_path.unlink()
-    with pytest.raises(TokenStorageError):
-        restarted.token_cipher(create=True)
-    assert not service.key_path.exists()
+    async def run():
+        assert client.allows(123)
+        assert not client.allows(456)
+        assert await client.unwatched() == [Episode(8, 5, "Тест", 2, 1, date(2026, 12, 2))]
+        await client.check_episode(8)
+
+    asyncio.run(run())
+    assert post.await_args_list[0].args == (SESSION_URL, {"login": "test", "password": "test-only"})
+    assert post.await_args_list[2].args[0] == SESSION_URL
+    assert post.await_args_list[-1].args == (
+        RPC_URL, {"jsonrpc": "2.0", "id": 1, "method": "manage.CheckEpisode", "params": {"id": 8}},
+        "fresh",
+    )
+
+
+def test_one_notification_per_show_and_retryable_watch(tmp_path, monkeypatch):
+    init_engine(tmp_path / "bot.sqlite")
+    settings = Settings(MYSHOWS_CHAT_ID=123, MYSHOWS_TOKEN="test-only")
+    telegram = SimpleNamespace(send_message=AsyncMock(
+        side_effect=[SimpleNamespace(message_id=message_id) for message_id in (875, 876, 877)]
+    ))
+    scheduler = BotScheduler(telegram, settings)
+    enqueue = AsyncMock()
+    monkeypatch.setattr(scheduler, "_enqueue_feed_poll", enqueue)
+    monkeypatch.setattr(bot_module, "DEPS", bot_module.BotDeps(settings, scheduler))
+    with session_scope() as session:
+        user = User(chat_id=123, tz="UTC")
+        session.add(user)
+        session.flush()
+        feed = Feed(user_id=user.id, url="https://myshows.me/", type="myshows")
+        session.add(feed)
+        session.flush()
+        feed_id = feed.id
+
+    aired = date.today() - timedelta(days=1)
+    first = Episode(10, 1, "Первый", 2, 1, aired)
+    second = Episode(11, 1, "Первый", 2, 2, aired)
+    other_show = Episode(20, 2, "Второй", 1, 1, aired)
+    future = Episode(30, 3, "Будущий", 1, 1, aired + timedelta(days=5))
+    unwatched = AsyncMock(side_effect=[
+        [second, first, other_show, future],
+        [other_show, second, first, future],
+        [other_show, second, future],
+    ])
+    check = AsyncMock(side_effect=[MyShowsError("сбой"), None])
+    monkeypatch.setattr(scheduler.myshows, "unwatched", unwatched)
+    monkeypatch.setattr(scheduler.myshows, "check_episode", check)
+
+    async def run():
+        await scheduler._poll_feed_job(feed_id)
+        await scheduler._poll_feed_job(feed_id)
+        sent = telegram.send_message.await_args_list
+        assert len(sent) == 2
+        first_message = next(call.kwargs for call in sent if first.link in call.kwargs["text"])
+        assert first_message["text"] == f'<a href="{first.link}">{first.title}</a>'
+        button = first_message["reply_markup"].inline_keyboard[0][0]
+        message = SimpleNamespace(chat=SimpleNamespace(id=123), message_id=875, delete=AsyncMock())
+        callback = SimpleNamespace(message=message, data=button.callback_data, answer=AsyncMock())
+
+        await bot_module.cb_myshows_watched(callback)
+        message.delete.assert_not_awaited()
+        enqueue.assert_not_awaited()
+
+        await bot_module.cb_myshows_watched(callback)
+        check.assert_awaited_with(first.id)
+        message.delete.assert_awaited_once()
+        enqueue.assert_awaited_once_with(feed_id)
+        with session_scope() as session:
+            assert session.get(CardEntry, int(button.callback_data.split(":")[-1])).status == "done"
+
+        await scheduler._poll_feed_job(feed_id)
+        assert len(telegram.send_message.await_args_list) == 3
+        assert second.link in telegram.send_message.await_args.kwargs["text"]
+
+    asyncio.run(run())

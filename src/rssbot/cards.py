@@ -10,6 +10,7 @@ from sqlalchemy import and_, or_
 
 from .db import CardEntry, CardMessage, Feed, Item, SomedayView, User, session_scope
 from .youtube_transcribe import extract_video_id
+from .myshows import FEED_TYPE as MYSHOWS_FEED_TYPE
 
 
 def video_preview_options(link: str) -> LinkPreviewOptions | None:
@@ -82,10 +83,13 @@ def ensure_item_card(chat_id: int, item_id: int) -> int:
             .first()
         )
         if card is None:
+            kind = "event" if (feed.type or "").startswith("event_") else "feed"
+            if feed.type == MYSHOWS_FEED_TYPE:
+                kind = MYSHOWS_FEED_TYPE
             card = CardEntry(
                 user_id=user.id,
                 source_key=source_key,
-                kind="event" if (feed.type or "").startswith("event_") else "feed",
+                kind=kind,
                 title=item.title or "(без названия)",
                 link=item.link,
                 duration_sec=item.duration_sec,

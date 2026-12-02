@@ -11,7 +11,8 @@ from .bot import router, set_deps
 from .config import Settings, ensure_data_dir
 from .db import Feed, init_engine, session_scope
 from .scheduler import BotScheduler
-from .myshows import MyShows
+from .myshows import FEED_TYPE as MYSHOWS_FEED_TYPE
+from .myshows_chat import MyShows
 from .rss import fetch_and_store_recent
 from . import web as webui
 from aiohttp import web
@@ -31,7 +32,7 @@ async def app() -> None:
     )
     dp = Dispatcher()
 
-    scheduler = BotScheduler(bot)
+    scheduler = BotScheduler(bot, settings)
     set_deps(settings, scheduler)
 
     myshows = MyShows(bot, settings)
@@ -41,15 +42,16 @@ async def app() -> None:
     # Start scheduler
     scheduler.start()
     scheduler.scheduler.add_job(
-        myshows.poll, "cron", hour=3, id="myshows-poll", coalesce=True, max_instances=1,
+        myshows.poll, "cron", hour=3, id="myshows-chat-poll", coalesce=True, max_instances=1,
     )
 
     # Schedule polling for existing enabled feeds
     with session_scope() as s:
-        feed_ids = [f.id for f in s.query(Feed).filter(Feed.enabled == True).all()]
-        for fid in feed_ids:
-            feed = s.get(Feed, fid)
+        feed_ids = []
+        for feed in s.query(Feed).filter(Feed.enabled == True).all():
             scheduler.schedule_feed_poll(feed.id, feed.poll_interval_min)
+            if feed.type != MYSHOWS_FEED_TYPE:
+                feed_ids.append(feed.id)
 
     # Optional backfill on startup (store last N unseen items without sending)
     backfill_n = settings.BACKFILL_ON_START_N
@@ -89,6 +91,7 @@ async def app() -> None:
     try:
         await dp.start_polling(bot, tasks_concurrency_limit=16)
     finally:
+        await scheduler.shutdown()
         await runner.cleanup()
 
 

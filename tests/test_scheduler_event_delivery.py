@@ -272,7 +272,7 @@ def test_ics_delivery_ignores_old_backlog_but_sends_recent_start(tmp_path):
     sent = asyncio.run(BotScheduler(bot=bot)._deliver_due_event_starts(feed_id))
     assert sent == 1
     assert len(bot.messages) == 1
-    assert "recent" in bot.messages[0][1]
+    assert bot.messages[0][1] == '<a href="https://example.com/recent">recent</a>'
 
 
 def _seed_card_item(tmp_path, *, link: str) -> int:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from html import escape as html_escape
@@ -16,8 +17,12 @@ from .db import Delivery, Feed, Item, User, session_scope, FeedBaseline
 from .rules import Content, matches_rules
 from .rss import compute_available_at, event_identity_hash, fetch_and_store_event_source, fetch_and_store_feed
 from .config import Settings
+from .myshows import FEED_TYPE as MYSHOWS_FEED_TYPE, MyShowsClient, delivery_candidates
 from .cards import choice_keyboard, ensure_item_card, linked_title, register_card_message
 from .youtube_context import video_duration_for_link
+
+logger = logging.getLogger(__name__)
+POLL_WORKERS = 4
 
 
 @dataclass
@@ -35,7 +40,7 @@ def _to_utc_aware(dt: Optional[datetime]) -> Optional[datetime]:
 
 def is_digest_source(feed: Feed) -> bool:
     return (feed.type or "").strip().lower() not in {
-        "event_json", "event_ics", "event_manual"
+        "event_json", "event_ics", "event_manual", MYSHOWS_FEED_TYPE
     }
 
 
@@ -62,17 +67,43 @@ def _with_mark_seen_button(
 
 
 class BotScheduler:
-    def __init__(self, bot: Bot) -> None:
+    def __init__(self, bot: Bot, settings: Settings | None = None) -> None:
         self.ctx = BotContext(bot=bot)
+        self.myshows = MyShowsClient(settings) if settings is not None else None
         self.scheduler = AsyncIOScheduler(timezone="UTC")
 
     def start(self) -> None:
         self.scheduler.start()
+        self._poll_queue: asyncio.Queue[int] = asyncio.Queue()
+        self._pending_polls: set[int] = set()
+        self._poll_workers = [
+            asyncio.create_task(self._poll_worker()) for _ in range(POLL_WORKERS)
+        ]
         # Digest scanner runs every minute
         self.scheduler.add_job(self._digest_scan_tick, "cron", second=0, id="digest-scan")
 
-    def shutdown(self) -> None:
+    async def shutdown(self) -> None:
         self.scheduler.shutdown(wait=False)
+        for worker in self._poll_workers:
+            worker.cancel()
+        await asyncio.gather(*self._poll_workers, return_exceptions=True)
+
+    async def _enqueue_feed_poll(self, feed_id: int) -> None:
+        if feed_id not in self._pending_polls:
+            self._pending_polls.add(feed_id)
+            self._poll_queue.put_nowait(feed_id)
+
+    async def _poll_worker(self) -> None:
+        while True:
+            feed_id = await self._poll_queue.get()
+            try:
+                await self._poll_feed_job(feed_id)
+            except Exception as exc:
+                # Exception details can contain credentials from a feed URL.
+                logger.warning("Poll failed for feed %s (%s)", feed_id, type(exc).__name__)
+            finally:
+                self._pending_polls.discard(feed_id)
+                self._poll_queue.task_done()
 
     def schedule_feed_poll(self, feed_id: int, interval_min: int) -> None:
         job_id = f"poll:{feed_id}"
@@ -92,7 +123,7 @@ class BotScheduler:
             except Exception:
                 pass
         self.scheduler.add_job(
-            self._poll_feed_job,
+            self._enqueue_feed_poll,
             trigger="interval",
             minutes=poll_interval,
             id=job_id,
@@ -125,30 +156,53 @@ class BotScheduler:
                 return
             feed_type = (feed.type or "").strip().lower()
 
+        if feed_type == MYSHOWS_FEED_TYPE:
+            await self._poll_myshows(feed_id)
+            return
         if feed_type in {"event_json", "event_ics", "event_manual"}:
-            try:
-                if feed_type in {"event_json", "event_ics"}:
-                    await fetch_and_store_event_source(feed_id)
-                if feed_type != "event_ics":
-                    await self._deliver_due_event_starts(feed_id)
-            except Exception:
-                return
-            return
-
-        try:
-            new_ids = await fetch_and_store_feed(feed_id)
-        except Exception:
-            return
-
-        if not new_ids:
+            if feed_type in {"event_json", "event_ics"}:
+                await fetch_and_store_event_source(feed_id)
+            if feed_type != "event_ics":
+                await self._deliver_due_event_starts(feed_id)
             return
 
         # handle deliveries for immediate mode
-        for item_id in new_ids:
+        for item_id in await fetch_and_store_feed(feed_id):
             await self._maybe_deliver_immediate(item_id)
 
+    async def _poll_myshows(self, feed_id: int) -> None:
+        with session_scope() as session:
+            feed = session.get(Feed, feed_id)
+            if feed is None or not feed.enabled or feed.mode != "immediate":
+                return
+            chat_id = feed.user.chat_id
+            user_id = feed.user_id
+        if self.myshows is None or not self.myshows.allows(chat_id):
+            return
+        episodes = await self.myshows.unwatched()
+        for item_id, episode in delivery_candidates(feed_id, episodes):
+            with session_scope() as session:
+                sent = session.query(Delivery.id).filter_by(
+                    item_id=item_id, channel="immediate", status="ok"
+                ).first()
+            if sent:
+                continue
+            card_id = ensure_item_card(chat_id, item_id)
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="✓", callback_data=f"myshows:watched:{card_id}"),
+            ]])
+            message = await self.ctx.bot.send_message(
+                chat_id=chat_id, text=linked_title(episode.title, episode.link), reply_markup=keyboard
+            )
+            register_card_message(card_id, chat_id, getattr(message, "message_id", None))
+            with session_scope() as session:
+                session.add(Delivery(
+                    item_id=item_id, feed_id=feed_id, user_id=user_id,
+                    channel="immediate", status="ok",
+                ))
+
     async def _send_event_start_message(
-        self, chat_id: int, title: str, link: str, item_id: Optional[int] = None
+        self, chat_id: int, title: str, link: str, item_id: Optional[int] = None,
     ) -> tuple[str, Optional[str]]:
         text = linked_title(title, link)
         try:
@@ -392,7 +446,9 @@ class BotScheduler:
                 link = item.link or ""
                 event_key_v = event_key
 
-            status, error = await self._send_event_start_message(chat_id, title, link, item_id_v)
+            status, error = await self._send_event_start_message(
+                chat_id, title, link, item_id_v
+            )
             with session_scope() as s:
                 s.add(
                     Delivery(

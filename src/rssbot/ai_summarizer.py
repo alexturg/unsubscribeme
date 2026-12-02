@@ -7,14 +7,21 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import groupby
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from .config import Settings
 from .resource_limits import bounded_work
 from .web_summarize import WebSummarizationError, fetch_webpage_content
 from .youtube_context import VideoContext, VideoContextError, fetch_video_context
-from .youtube_summarize import SummarizationError, summarize_text, summarize_text_with_openai
+from .youtube_summarize import (
+    LONG_SUMMARY_SEPARATOR,
+    SummarizationError,
+    summarize_long_transcript_with_openai,
+    summarize_text,
+    summarize_text_with_openai,
+)
 from .youtube_transcribe import (
     TranscriptError,
     TranscriptSegment,
@@ -44,6 +51,7 @@ class AiSummaryResult:
     source_type: str = "youtube"
     summary_basis: str = "captions"
     video_id: Optional[str] = None
+    short_summary_text: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -285,6 +293,9 @@ def _summarize_sync(
     *,
     video_url: str,
     custom_prompt: Optional[str],
+    long_deadline: Optional[float] = None,
+    on_progress: Optional[Callable[[str], None]] = None,
+    trace_id: str = "-",
 ) -> _YouTubeSummarySyncResult:
     _require_supported_mode(settings)
     languages = _parse_languages(settings.AI_SUMMARIZER_LANGUAGES)
@@ -294,6 +305,8 @@ def _summarize_sync(
     target_language = _infer_instruction_language(custom_prompt)
     video_id = extract_video_id(video_url)
 
+    if on_progress:
+        on_progress("Получаю субтитры YouTube")
     try:
         segments = fetch_transcript(
             video_id=video_id,
@@ -301,9 +314,17 @@ def _summarize_sync(
             **transcript_options_from_settings(settings),
         )
     except TranscriptError as exc:
-        logging.warning("YouTube transcript fetch failed for video_id=%s: %s", video_id, exc)
+        if long_deadline is not None:
+            logging.warning("ai_long %s captions failed error_type=%s", trace_id, type(exc).__name__)
+        else:
+            logging.warning("YouTube transcript fetch failed for video_id=%s: %s", video_id, exc)
         if not _transcript_error_means_missing_subtitles(exc):
             raise
+        if long_deadline is not None:
+            return _summarize_sync_with_whisper(
+                settings, video_url=video_url, custom_prompt=custom_prompt,
+                long_deadline=long_deadline, on_progress=on_progress, trace_id=trace_id,
+            )
         return _summarize_youtube_context_fallback(
             settings,
             video_id=video_id,
@@ -312,12 +333,25 @@ def _summarize_sync(
         )
 
     plain_transcript = " ".join(segment.text for segment in segments)
-    summary = _summarize_source_text_by_mode(
-        settings,
-        source_text=plain_transcript,
-        custom_prompt=custom_prompt,
-        target_language=target_language,
-    )
+    if long_deadline is not None:
+        logging.info("ai_long %s captions ready segments=%d", trace_id, len(segments))
+        sections = (
+            " ".join(segment.text for segment in group)
+            for _, group in groupby(segments, key=lambda segment: int(segment.start // 600))
+        )
+        summary = summarize_long_transcript_with_openai(
+            sections, model=settings.AI_SUMMARIZER_OPENAI_MODEL,
+            api_key=settings.OPENAI_API_KEY, custom_prompt=custom_prompt,
+            target_language=target_language, deadline=long_deadline,
+            on_progress=on_progress, trace_id=trace_id,
+        )
+    else:
+        summary = _summarize_source_text_by_mode(
+            settings,
+            source_text=plain_transcript,
+            custom_prompt=custom_prompt,
+            target_language=target_language,
+        )
     return _YouTubeSummarySyncResult(
         video_id=video_id,
         languages=languages,
@@ -334,6 +368,9 @@ def _summarize_sync_with_whisper(
     *,
     video_url: str,
     custom_prompt: Optional[str],
+    long_deadline: Optional[float] = None,
+    on_progress: Optional[Callable[[str], None]] = None,
+    trace_id: str = "-",
 ) -> _YouTubeSummarySyncResult:
     _require_supported_mode(settings)
     target_language = _infer_instruction_language(custom_prompt)
@@ -352,13 +389,23 @@ def _summarize_sync_with_whisper(
             int(getattr(settings, "AI_SUMMARIZER_WHISPER_DOWNLOAD_TIMEOUT_SEC", 240)),
         ),
         yt_dlp_binary=str(getattr(settings, "AI_SUMMARIZER_WHISPER_YTDLP_BINARY", "yt-dlp")),
+        **({"on_progress": on_progress} if on_progress else {}),
     )
-    summary = _summarize_source_text_by_mode(
-        settings,
-        source_text=transcript_text,
-        custom_prompt=custom_prompt,
-        target_language=target_language,
-    )
+    if long_deadline is not None:
+        sections = (transcript_text,)
+        summary = summarize_long_transcript_with_openai(
+            sections, model=settings.AI_SUMMARIZER_OPENAI_MODEL,
+            api_key=settings.OPENAI_API_KEY, custom_prompt=custom_prompt,
+            target_language=target_language, deadline=long_deadline,
+            on_progress=on_progress, trace_id=trace_id,
+        )
+    else:
+        summary = _summarize_source_text_by_mode(
+            settings,
+            source_text=transcript_text,
+            custom_prompt=custom_prompt,
+            target_language=target_language,
+        )
     return _YouTubeSummarySyncResult(
         video_id=video_id,
         languages=[],
@@ -439,10 +486,28 @@ async def summarize_video(
     video_url: str,
     custom_prompt: Optional[str],
     force_whisper: bool = False,
+    long_summary: bool = False,
+    on_progress: Optional[Callable[[str], None]] = None,
 ) -> AiSummaryResult:
     """Summarize YouTube video or arbitrary webpage URL."""
     timeout = max(10, int(settings.AI_SUMMARIZER_TIMEOUT_SEC))
     is_youtube_source = _looks_like_youtube_source(video_url)
+
+    sync_options = {}
+    if long_summary:
+        if not is_youtube_source:
+            raise AiSummarizerError("/ai_long принимает только видео YouTube.")
+        if _require_supported_mode(settings) != "openai":
+            raise AiSummarizerError("Для /ai_long требуется режим OpenAI.")
+        trace_id = f"{extract_video_id(video_url)}/{uuid.uuid4().hex[:8]}"
+        started = time.monotonic()
+
+        def report(stage: str) -> None:
+            logging.info("ai_long %s elapsed=%.1fs stage=%s", trace_id, time.monotonic() - started, stage)
+            if on_progress:
+                on_progress(stage)
+
+        sync_options.update(long_deadline=started + timeout, on_progress=report, trace_id=trace_id)
 
     youtube_result: Optional[_YouTubeSummarySyncResult] = None
     source_url = ""
@@ -461,6 +526,7 @@ async def summarize_video(
                     settings,
                     video_url=video_url,
                     custom_prompt=custom_prompt,
+                    **sync_options,
                 ),
                 timeout=timeout,
             )
@@ -480,6 +546,8 @@ async def summarize_video(
                 timeout=timeout,
             )
     except asyncio.TimeoutError as exc:
+        if long_summary:
+            logging.warning("ai_long %s timed out after %ds", trace_id, timeout)
         raise AiSummarizerError(f"Таймаут суммаризации ({timeout} сек).") from exc
     except ValueError as exc:
         raise AiSummarizerError(str(exc)) from exc
@@ -496,6 +564,15 @@ async def summarize_video(
 
     if not summary.strip():
         raise AiSummarizerError("Суммаризатор вернул пустой текст summary.")
+
+    short_summary = None
+    if long_summary:
+        brief, _, full = summary.partition(f"\n{LONG_SUMMARY_SEPARATOR}\n")
+        summary = full.strip() or brief.strip()
+        short_summary = " ".join((brief.strip() or summary).split())
+        if len(short_summary) > 500:
+            clipped = short_summary[:499]
+            short_summary = (clipped.rsplit(" ", 1)[0] if " " in clipped else clipped) + "…"
 
     persist_outputs = bool(getattr(settings, "AI_SUMMARIZER_SAVE_OUTPUT_FILES", False))
     summary_path: Optional[Path] = None
@@ -575,6 +652,7 @@ async def summarize_video(
         source_type="youtube" if is_youtube_source else "web_page",
         summary_basis=summary_basis,
         video_id=video_id,
+        short_summary_text=short_summary,
     )
 
 

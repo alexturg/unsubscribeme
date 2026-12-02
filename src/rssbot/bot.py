@@ -28,7 +28,7 @@ from aiogram.types import (
 )
 
 from .config import Settings
-from .db import Delivery, Feed, FeedBaseline, FeedRule, Item, Session, User, session_scope
+from .db import Delivery, Feed, FeedBaseline, FeedRule, Item, MyShowsConnection, Session, User, session_scope
 from .db import CardEntry, CardMessage, delete_feed_data
 from .cards import (
     advance_someday_view,
@@ -44,6 +44,7 @@ from .cards import (
     video_preview_options,
 )
 from .scheduler import BotScheduler, is_digest_source
+from .myshows import FEED_TYPE as MYSHOWS_FEED_TYPE, SOURCE_URL as MYSHOWS_SOURCE_URL, MyShowsError, card_episode
 from .digest_schedule import digest_day_label, parse_digest_day
 from .rss import fetch_and_store_event_source, fetch_and_store_latest_item
 from .web_summarize import _is_reddit_host, fetch_webpage_content
@@ -745,6 +746,7 @@ async def _run_ai_summary(
     send_text: Callable[[str, Optional[InlineKeyboardMarkup]], Awaitable[Optional[Message]]],
     *,
     force_whisper: bool = False,
+    long_summary: bool = False,
     source_request_message: Optional[Message] = None,
     card_message: Optional[Message] = None,
     existing_card_id: Optional[int] = None,
@@ -767,10 +769,14 @@ async def _run_ai_summary(
             return None
 
     progress_message: Optional[Message] = None
+    progress_task: Optional[asyncio.Task] = None
     request_message = source_request_message
 
     async def _cleanup_progress_message() -> None:
         nonlocal progress_message
+        if progress_task is not None:
+            progress_task.cancel()
+            await asyncio.gather(progress_task, return_exceptions=True)
         if progress_message is None:
             return
         try:
@@ -806,9 +812,43 @@ async def _run_ai_summary(
         if force_whisper
         else "Запускаю суммаризацию контента. Это может занять 20-90 секунд."
     )
+    if long_summary:
+        start_text = "Разбираю длинное видео по частям и собираю общую сводку. Это может занять несколько минут."
     progress_message = await _safe_send(start_text)
     if progress_message is None:
         return False
+
+    progress_stage = "Запуск"
+    summary_options = {}
+    if long_summary:
+        loop = asyncio.get_running_loop()
+        stage_changed = asyncio.Event()
+        started = loop.time()
+
+        def set_stage(stage: str) -> None:
+            nonlocal progress_stage
+            progress_stage = stage
+            stage_changed.set()
+
+        async def show_progress() -> None:
+            while True:
+                await stage_changed.wait()
+                stage_changed.clear()
+                elapsed = int(loop.time() - started)
+                try:
+                    await progress_message.edit_text(
+                        f"Разбираю длинное видео…\n{progress_stage} · {elapsed // 60}:{elapsed % 60:02d}",
+                    )
+                except Exception as exc:
+                    logging.debug("Could not edit ai_long progress: %s", type(exc).__name__)
+                await asyncio.sleep(4)
+
+        def report_progress(stage: str) -> None:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(set_stage, stage)
+
+        summary_options.update(long_summary=True, on_progress=report_progress)
+        progress_task = asyncio.create_task(show_progress())
 
     try:
         result = await summarize_video(
@@ -817,13 +857,18 @@ async def _run_ai_summary(
             video_url=video_url,
             custom_prompt=custom_prompt,
             force_whisper=force_whisper,
+            **summary_options,
         )
+    except asyncio.CancelledError:
+        await _cleanup_progress_message()
+        raise
     except AiSummarizerError as exc:
         await _cleanup_progress_message()
         await _safe_send(
             "Не удалось сделать суммаризацию.\n"
             f"Источник: {video_url}\n"
             f"Ошибка: {str(exc)}"
+            + (f"\nПоследний этап: {progress_stage}" if long_summary else "")
         )
         return False
     except Exception as exc:
@@ -853,28 +898,27 @@ async def _run_ai_summary(
 
     response_text = f"{status_line}\nИсточник: {video_url}{focus_text}\n\n{result.summary_text}"
     card_id = create_ai_card(chat_id, f"AI: {video_url}", video_url, response_text)
-    if result.summary_basis == "metadata_comments" and result.video_id and not force_whisper:
-        whisper_kb = choice_keyboard(
-            card_id,
-            rows=[
-                [
-                    InlineKeyboardButton(
-                        text="Сделать транскрипцию через Whisper",
-                        callback_data=f"ai:whisper:{result.video_id}",
-                    )
-                ]
-            ]
-        )
-        sent = await _safe_send(response_text, reply_markup=whisper_kb)
+    if long_summary and result.short_summary_text:
+        source = f"https://youtu.be/{result.video_id}" if result.video_id else video_url
+        preview = f"{status_line}\nИсточник: {source}\n\n{result.short_summary_text}"
+        more = InlineKeyboardButton(text="More", callback_data=f"ai:page:{card_id}:0")
+        sent = await _safe_send(preview, reply_markup=choice_keyboard(card_id, rows=[[more]]))
         if sent is None:
             return False
         register_card_message(card_id, chat_id, getattr(sent, "message_id", None))
         await _cleanup_source_request_message()
         return True
 
-    seen_kb = choice_keyboard(card_id)
-    for chunk in split_message_chunks(response_text):
-        sent = await _safe_send(chunk, reply_markup=seen_kb)
+    rows = []
+    if result.summary_basis == "metadata_comments" and result.video_id and not force_whisper:
+        rows.append([InlineKeyboardButton(
+            text="Сделать транскрипцию через Whisper",
+            callback_data=f"ai:whisper:{result.video_id}",
+        )])
+    keyboard = choice_keyboard(card_id, rows=rows)
+    chunks = split_message_chunks(response_text, max_len=1900 if long_summary else 3800)
+    for index, chunk in enumerate(chunks, start=1):
+        sent = await _safe_send(chunk, reply_markup=keyboard if index == len(chunks) else None)
         if sent is None:
             return False
         register_card_message(card_id, chat_id, getattr(sent, "message_id", None))
@@ -1243,10 +1287,15 @@ async def cb_transcribe_whisper_confirm(callback: CallbackQuery) -> None:
 
 @router.message(Command("ai"))
 async def cmd_ai(message: Message) -> None:
-    """Суммаризировать YouTube-видео или обычную веб-страницу.
+    await _handle_ai_command(message)
 
-    Формат: /ai <youtube_url_or_video_id_or_page_url> [что именно вас интересует]
-    """
+
+@router.message(Command("ai_long"))
+async def cmd_ai_long(message: Message) -> None:
+    await _handle_ai_command(message, long_summary=True)
+
+
+async def _handle_ai_command(message: Message, *, long_summary: bool = False) -> None:
     user_id = _ensure_user_id(message)
     if not user_id:
         await message.answer(html_escape("Доступ запрещен.", quote=False))
@@ -1255,10 +1304,12 @@ async def cmd_ai(message: Message) -> None:
     try:
         request = parse_ai_request_text(message.text or "")
     except ValueError:
+        command = "/ai_long" if long_summary else "/ai"
+        source = "youtube_url_or_video_id" if long_summary else "youtube_url_or_video_id_or_page_url"
         await message.answer(
             html_escape(
-                "Использование: /ai <youtube_url_or_video_id_or_page_url> [дополнительный фокус]\n"
-                "Пример: /ai https://www.youtube.com/watch?v=dQw4w9WgXcQ "
+                f"Использование: {command} <{source}> [дополнительный фокус]\n"
+                f"Пример: {command} https://www.youtube.com/watch?v=dQw4w9WgXcQ "
                 "Выдели только практические выводы и риски.",
                 quote=False,
             )
@@ -1280,6 +1331,7 @@ async def cmd_ai(message: Message) -> None:
         request.custom_prompt,
         _send_text,
         source_request_message=message,
+        long_summary=long_summary,
     )
 
 
@@ -1407,6 +1459,37 @@ async def cb_mark_seen(callback: CallbackQuery) -> None:
         await callback.answer("Не удалось удалить сообщение.", show_alert=True)
 
 
+@router.callback_query(F.data.startswith("myshows:watched:"))
+async def cb_myshows_watched(callback: CallbackQuery) -> None:
+    message = callback.message
+    if message is None or not _is_allowed(message.chat.id):
+        await callback.answer("Доступ запрещён.", show_alert=True)
+        return
+    chat_id = message.chat.id
+    client = DEPS.scheduler.myshows
+    if client is None or not client.allows(chat_id):
+        await callback.answer("MyShows не подключён.", show_alert=True)
+        return
+    try:
+        card_id = int(callback.data.removeprefix("myshows:watched:"))
+    except ValueError:
+        await callback.answer("Некорректная кнопка.", show_alert=True)
+        return
+    episode = card_episode(chat_id, card_id)
+    if episode is None:
+        await callback.answer("Запись недоступна.", show_alert=True)
+        return
+    feed_id, episode_id = episode
+    try:
+        await client.check_episode(episode_id)
+    except MyShowsError as exc:
+        await callback.answer(f"{exc} Можно повторить.", show_alert=True)
+        return
+
+    await DEPS.scheduler._enqueue_feed_poll(feed_id)
+    await _finish_card_choice(callback, card_id, "done", label="Отмечено в MyShows ✓")
+
+
 @router.callback_query(F.data.startswith("card:"))
 async def cb_card_choice(callback: CallbackQuery) -> None:
     message = callback.message
@@ -1422,6 +1505,13 @@ async def cb_card_choice(callback: CallbackQuery) -> None:
     if status not in {"done", "skipped", "someday"}:
         await callback.answer("Некорректная кнопка.", show_alert=True)
         return
+    await _finish_card_choice(callback, card_id, status)
+
+
+async def _finish_card_choice(
+    callback: CallbackQuery, card_id: int, status: str, label: Optional[str] = None
+) -> None:
+    message = callback.message
     found, message_ids = choose_card(message.chat.id, card_id, status)
     if not found:
         await callback.answer("Запись недоступна.", show_alert=True)
@@ -1439,7 +1529,7 @@ async def cb_card_choice(callback: CallbackQuery) -> None:
         await message.delete()
     except Exception:
         failed = True
-    label = {"done": "Отмечено ✓", "skipped": "Пропущено", "someday": "Добавлено в Someday"}[status]
+    label = label or {"done": "Отмечено ✓", "skipped": "Пропущено", "someday": "Добавлено в Someday"}[status]
     await callback.answer(label if not failed else f"{label}, но не все сообщения удалось удалить.", show_alert=failed)
 
 
@@ -2075,6 +2165,44 @@ async def cmd_addeventsource(message: Message) -> None:
     await _create_event_source_feed_reply(message, user_id, url, label, interval, source_type=source_type)
 
 
+@router.message(Command("addmyshows"))
+@_delete_management_command
+async def cmd_addmyshows(message: Message) -> None:
+    with session_scope() as session:
+        connected = session.get(MyShowsConnection, message.chat.id) is not None
+    if connected:
+        await message.answer("Подключение MyShows уже настроено. Управляй им через /myshows.")
+        return
+    client = DEPS.scheduler.myshows
+    if message.chat.type != "private" or not _is_allowed(message.chat.id):
+        await message.answer("MyShows подключается в личном чате с ботом.")
+        return
+    if client is None or not client.allows(message.chat.id):
+        await message.answer("Укажи настройки MyShows в окружении тестового бота.")
+        return
+    try:
+        await client.unwatched()
+    except MyShowsError as exc:
+        await message.answer(str(exc))
+        return
+    user_id = _ensure_user_id(message)
+    interval = max(1, DEPS.settings.DEFAULT_POLL_INTERVAL_MIN)
+    with session_scope() as session:
+        feed = session.query(Feed).filter_by(user_id=user_id, type=MYSHOWS_FEED_TYPE).first()
+        if feed is None:
+            feed = Feed(user_id=user_id, type=MYSHOWS_FEED_TYPE, url=MYSHOWS_SOURCE_URL, name="MyShows")
+            session.add(feed)
+        feed.enabled = True
+        feed.mode = "immediate"
+        feed.poll_interval_min = interval
+        session.flush()
+        feed_id = feed.id
+
+    DEPS.scheduler.schedule_feed_poll(feed_id, interval)
+    await DEPS.scheduler._enqueue_feed_poll(feed_id)
+    await message.answer(f"MyShows подключён (id={feed_id}).")
+
+
 @router.message(Command("addics"))
 @_delete_management_command
 async def cmd_addics(message: Message) -> None:
@@ -2420,6 +2548,9 @@ async def cmd_setmode(message: Message) -> None:
         feed = s.get(Feed, feed_id)
         if not feed or feed.user_id != user_id:
             await message.answer("Лента не найдена.")
+            return
+        if feed.type == MYSHOWS_FEED_TYPE and mode != "immediate":
+            await message.answer("MyShows поддерживает только режим immediate.")
             return
         feed.mode = mode
         if mode == "digest":

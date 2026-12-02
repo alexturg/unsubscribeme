@@ -361,3 +361,96 @@ def test_double_ai_click_runs_summary_once(monkeypatch):
     assert len(calls) == 1
     assert len(message.edits) == 2
     assert not sent
+
+
+def test_ai_long_command_shows_short_summary_and_opens_full_version(monkeypatch):
+    monkeypatch.setattr(bot_module, "_ensure_user_id", lambda _: 1)
+    monkeypatch.setattr(bot_module, "_is_allowed", lambda _: True)
+    monkeypatch.setattr(bot_module, "DEPS", SimpleNamespace(settings=SimpleNamespace()))
+    sent, send_text = _make_send_text()
+    progress_shown: asyncio.Event
+
+    async def summarize(_settings, **kwargs):
+        assert kwargs["long_summary"] is True
+        assert kwargs["video_url"] == "https://youtu.be/y4rykwJv69k"
+        assert kwargs["custom_prompt"] == "главные аргументы"
+        await asyncio.to_thread(kwargs["on_progress"], "Фрагменты 1/22")
+        await asyncio.wait_for(progress_shown.wait(), timeout=5)
+        return AiSummaryResult(
+            summary_text="Полная версия интервью.\n" + "Детали. " * 400,
+            short_summary_text="Короткий итог.",
+            summary_path=None,
+            transcript_path=None,
+            source_type="youtube",
+            summary_basis="captions",
+        )
+
+    monkeypatch.setattr(bot_module, "summarize_video", summarize)
+
+    async def answer(text, reply_markup=None):
+        sent_message = await send_text(text, reply_markup)
+        if len(sent) == 1:
+            async def edit_text(text, **kwargs):
+                await DummyMessage.edit_text(sent_message, text, **kwargs)
+                progress_shown.set()
+
+            sent_message.edit_text = edit_text
+        return sent_message
+
+    message = DummyMessage("/ai_long https://youtu.be/y4rykwJv69k главные аргументы")
+    message.answer = answer
+    async def run_command():
+        nonlocal progress_shown
+        progress_shown = asyncio.Event()
+        await bot_module.cmd_ai_long(message)
+
+    asyncio.run(run_command())
+
+    assert sent[0][2].deleted
+    assert "Фрагменты 1/22" in sent[0][2].edits[0][0]
+    assert len(sent) == 2
+    assert "Короткий итог." in sent[1][0]
+    assert "Полная версия" not in sent[1][0]
+    more = next(button for row in sent[1][1].inline_keyboard for button in row if button.text == "More")
+    summary_message = sent[1][2]
+    summary_message.reply_markup = sent[1][1]
+    callback = DummyCallback(summary_message)
+    callback.data = more.callback_data
+    asyncio.run(bot_module.cb_ai_page(callback))
+    assert "Полная версия интервью." in summary_message.text
+    assert any(button.text == "→" for row in summary_message.reply_markup.inline_keyboard for button in row)
+
+
+
+@pytest.mark.parametrize("basis", ["captions", "metadata_comments"])
+def test_split_ai_response_has_buttons_only_on_the_last_message(monkeypatch, basis):
+    monkeypatch.setattr(bot_module, "DEPS", SimpleNamespace(settings=SimpleNamespace()))
+    sent, send = _make_send_text()
+
+    async def send_text(text, reply_markup=None):
+        message = await send(text, reply_markup)
+        message.message_id = len(sent)
+        return message
+
+    summary_text = "Детали интервью.\n" * 500
+
+    async def summarize(*args, **kwargs):
+        return AiSummaryResult(
+            summary_text, None, None, summary_basis=basis, video_id="y4rykwJv69k",
+        )
+
+    monkeypatch.setattr(bot_module, "summarize_video", summarize)
+
+    assert asyncio.run(bot_module._run_ai_summary(
+        123, "https://youtu.be/y4rykwJv69k", None, send_text,
+    ))
+
+    responses = sent[1:]
+    assert len(responses) > 1
+    assert all(markup is None for _, markup, _ in responses[:-1])
+    buttons = [button for row in responses[-1][1].inline_keyboard for button in row]
+    assert any(button.text == "✓" for button in buttons)
+    assert any((button.callback_data or "").startswith("ai:whisper:") for button in buttons) == (
+        basis == "metadata_comments"
+    )
+    assert "".join(text for text, _, _ in responses).endswith(summary_text)
