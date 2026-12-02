@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import List, Optional
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,6 +20,8 @@ class Settings(BaseSettings):
         default=None,
         description="OpenAI API key (used for /ai in openai mode)",
     )
+
+    MYSHOWS_TOKEN_KEY: Optional[SecretStr] = Field(default=None)
 
     # Comma-separated list of chat ids allowed to interact with the bot.
     ALLOWED_CHAT_IDS: Optional[str] = Field(

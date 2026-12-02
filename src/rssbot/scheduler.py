@@ -150,7 +150,7 @@ class BotScheduler:
     async def _send_event_start_message(
         self, chat_id: int, title: str, link: str, item_id: Optional[int] = None
     ) -> tuple[str, Optional[str]]:
-        text = f"Старт трансляции: {linked_title(title, link)}"
+        text = linked_title(title, link)
         try:
             card_id = ensure_item_card(chat_id, item_id) if item_id is not None else None
             rows = (

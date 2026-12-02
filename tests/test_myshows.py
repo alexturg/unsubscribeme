@@ -1,0 +1,142 @@
+import asyncio
+from datetime import datetime, timezone
+from types import SimpleNamespace as Obj
+from unittest.mock import AsyncMock
+
+import pytest
+from cryptography.fernet import Fernet
+
+from rssbot.config import Settings
+from rssbot.db import MyShowsConnection, MyShowsProgress, init_engine, session_scope
+from rssbot.myshows import Episode, MyShows, MyShowsAPI, RejectedToken
+
+
+AIRED = datetime(2000, 1, 1, tzinfo=timezone.utc)
+SHOW = {"show": {"id": 50, "title": "A & B"}, "watchStatus": "watching", "watchedEpisodes": 0}
+EPISODES = [Episode(i, 1, i, f"Name {i}", AIRED) for i in range(1, 4)]
+
+
+@pytest.fixture
+def integration(tmp_path):
+    init_engine(tmp_path / "bot.sqlite")
+    send = AsyncMock(side_effect=[Obj(message_id=i) for i in range(10, 50)])
+    bot = Obj(send_message=send, edit_message_reply_markup=AsyncMock())
+    settings = Settings(
+        TELEGRAM_BOT_TOKEN="123456:TEST_ONLY_NO_NETWORK",
+        MYSHOWS_TOKEN_KEY=Fernet.generate_key().decode(),
+        ALLOWED_CHAT_IDS="",
+    )
+    service = MyShows(bot, settings)
+    service.api = Obj(
+        watching=AsyncMock(return_value=[SHOW]),
+        recent_watches=AsyncMock(return_value=set()),
+        episodes=AsyncMock(return_value=EPISODES),
+        check=AsyncMock(),
+        mark=AsyncMock(),
+    )
+    return service
+
+
+def message(chat_id=100, message_id=1, **attrs):
+    return Obj(chat=Obj(id=chat_id, type="private"), from_user=Obj(id=chat_id),
+               answer=AsyncMock(), delete=AsyncMock(), message_id=message_id, **attrs)
+
+
+def test_one_card_at_a_time_and_remote_failure_is_retryable(integration):
+    service = integration
+    token = "test-scrobble-token"
+
+    async def scenario():
+        await service.connect(message(), "viewer")
+        await service.sync(100)
+        assert service.bot.send_message.await_count == 1
+        assert "A &amp; B · S01E01" in service.bot.send_message.call_args.args[1]
+
+        await service.save_token(message(), token)
+        with session_scope() as session:
+            connection = session.get(MyShowsConnection, 100)
+            assert token not in connection.token
+            assert session.get(MyShowsConnection, 101) is None
+        service.api.check.assert_awaited_once_with(token)
+
+        service.api.mark.side_effect = RejectedToken
+        with pytest.raises(RejectedToken):
+            await service.mark_watched(message(message_id=10), connection, 50, 1)
+        with session_scope() as session:
+            assert session.get(MyShowsProgress, (100, 50)).notified_id == 1
+
+        service.api.mark.side_effect = None
+        await service.mark_watched(message(message_id=10), connection, 50, 1)
+        assert service.api.mark.call_args.args == (token, 50, EPISODES[0])
+        assert "S01E02" in service.bot.send_message.call_args.args[1]
+        await service.mark_watched(message(message_id=10), connection, 50, 1)
+        assert service.api.mark.await_count == 2
+        assert service.bot.send_message.await_count == 2
+
+        await service.apply_button(message(), "disconnect", [])
+        with session_scope() as session:
+            assert session.get(MyShowsConnection, 100) is None
+            assert session.get(MyShowsProgress, (100, 50)) is None
+
+    asyncio.run(scenario())
+
+
+def test_suggests_next_but_waits_for_initial_confirmation(integration):
+    service = integration
+    service.api.watching.return_value = [{**SHOW, "watchedEpisodes": 2}]
+    service.api.recent_watches.return_value = {2}
+
+    async def scenario():
+        await service.connect(message(), "viewer")
+        await service.poll()
+        assert service.bot.send_message.await_count == 1
+        buttons = service.bot.send_message.call_args.kwargs["reply_markup"].inline_keyboard
+        assert buttons[0][0].text == "Продолжить с S01E03"
+        await service.apply_button(message(message_id=9), "start", ["50", "1", "3"])
+        assert service.bot.send_message.await_count == 1
+        await service.apply_button(message(message_id=10), "start", ["50", "1", "3"])
+        assert service.bot.send_message.await_count == 2
+        assert "S01E03" in service.bot.send_message.call_args.args[1]
+
+    asyncio.run(scenario())
+
+
+def test_only_reply_from_the_owner_consumes_token_prompt(integration):
+    service = integration
+
+    async def scenario():
+        await service.connect(message(), "viewer")
+        origin = message()
+        origin.answer.return_value = Obj(message_id=99)
+        await service.apply_button(origin, "token", [])
+        reply = Obj(message_id=99)
+        wrong_chat = message(chat_id=101, text="token", reply_to_message=reply)
+        assert not await service.is_reply(wrong_chat)
+        supplied = message(text="my-test-token", reply_to_message=reply)
+        await service.reply(supplied)
+        supplied.delete.assert_awaited_once()
+        service.api.check.assert_awaited_once_with("my-test-token")
+        assert not await service.is_reply(supplied)
+
+    asyncio.run(scenario())
+
+
+def test_scrobble_payload_and_catalog_filters():
+    api = MyShowsAPI()
+    api.request = AsyncMock(return_value={
+        "action": "scrobble", "match": "exact", "objectType": "episode", "objectId": 2,
+    })
+    asyncio.run(api.mark("token", 50, EPISODES[1]))
+    _, call = api.request.call_args
+    assert call["token"] == "token"
+    assert call["payload"]["show"]["ids"]["myshowsId"] == "50"
+    assert call["payload"]["episode"]["ids"]["myshowsId"] == "2"
+
+    api.rpc = AsyncMock(return_value={"episodes": [
+        {"id": 100, "title": "Special", "seasonNumber": 1, "episodeNumber": 0, "isSpecial": True},
+        {"id": 2, "title": "Regular", "seasonNumber": 1, "episodeNumber": 2,
+         "isSpecial": False, "airDate": "2000-01-01T00:00:00+0300"},
+    ]})
+    episodes = asyncio.run(api.episodes(50))
+    assert [episode.id for episode in episodes] == [2]
+    assert episodes[0].aired_at is not None

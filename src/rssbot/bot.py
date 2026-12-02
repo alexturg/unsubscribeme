@@ -153,6 +153,7 @@ async def cmd_start(message: Message) -> None:
         "   Или просто отправь ссылку, чтобы сохранить её карточкой.\n"
         "2) Проверь список: /list\n"
         "3) Настрой режим/фильтры: /setmode, /setfilter\n\n"
+        "<b>MyShows:</b> /myshows\n"
         "<b>События:</b> /addeventsource, /addics, /addevents\n"
         "<b>AI:</b> /ai, /audio, /transcribe, /bullshit\n"
         "<b>Управление:</b> /remove, /mute, /unmute, /digest, /someday"
