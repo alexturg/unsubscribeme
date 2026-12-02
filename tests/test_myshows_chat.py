@@ -9,9 +9,9 @@ from aiogram.methods import DeleteMessage
 from cryptography.fernet import Fernet
 
 from rssbot.config import Settings
-from rssbot.db import Feed, MyShowsConnection, MyShowsProgress, User, init_engine, session_scope
+from rssbot.db import Feed, MyShowsConnection, MyShowsDeferred, MyShowsProgress, User, init_engine, session_scope
 from rssbot.myshows import FEED_TYPE, SOURCE_URL
-from rssbot.myshows_chat import Episode, MyShows, MyShowsAPI, RejectedToken, TokenStorageError
+from rssbot.myshows_chat import Episode, MyShows, MyShowsAPI, MyShowsError, RejectedToken, TokenStorageError
 
 
 AIRED = datetime(2000, 1, 1, tzinfo=timezone.utc)
@@ -212,5 +212,63 @@ def test_sync_removes_watched_card_or_disables_button_if_deletion_is_refused(int
         service.bot.delete_message.assert_awaited_once_with(chat_id=100, message_id=10)
         service.bot.edit_message_reply_markup.assert_awaited_once_with(chat_id=100, message_id=10)
         assert "S01E02" in service.bot.send_message.call_args.args[1]
+
+    asyncio.run(scenario())
+
+
+def test_deferred_episode_stays_hidden_until_resumed(integration):
+    service = integration
+
+    async def scenario():
+        await service.connect(message(), "viewer")
+        await service.sync(100, repeat_setup=True)
+        updated = service.bot.edit_message_reply_markup.call_args.kwargs["reply_markup"]
+        assert updated.inline_keyboard[1][0].text == "Отложить"
+
+        await service.apply_button(message(message_id=10, text="A & B · S01E01"), "later_card", ["50", "1"])
+        service.bot.delete_message.assert_awaited_once_with(chat_id=100, message_id=10)
+        await service.poll()
+        assert service.bot.send_message.await_count == 1
+        service.api.mark.assert_not_awaited()
+
+        other_chat = message(chat_id=101)
+        await service.later(other_chat)
+        other_chat.answer.assert_awaited_once_with("Отложенных серий MyShows пока нет.")
+
+        listing = message(message_id=90)
+        await service.later(listing)
+        assert "A &amp; B · S01E01" in listing.answer.call_args.args[0]
+        markup = listing.answer.call_args.kwargs["reply_markup"]
+        assert markup.inline_keyboard[0][0].callback_data == "myshows-chat:resume:50:1"
+
+        service.api.episodes.side_effect = MyShowsError
+        with pytest.raises(MyShowsError):
+            await service.apply_button(listing, "resume", ["50", "1"])
+        with session_scope() as session:
+            assert session.get(MyShowsDeferred, (100, 50)).episode_id == 1
+
+        service.api.episodes.side_effect = None
+        await service.apply_button(listing, "resume", ["50", "1"])
+        await service.poll()
+        assert service.bot.send_message.await_count == 2
+        assert "S01E01" in service.bot.send_message.call_args.args[1]
+        service.bot.delete_message.assert_awaited_with(chat_id=100, message_id=90)
+        with session_scope() as session:
+            assert session.get(MyShowsDeferred, (100, 50)) is None
+
+    asyncio.run(scenario())
+
+
+def test_remote_watch_clears_deferred_episode(integration):
+    service = integration
+
+    async def scenario():
+        await service.connect(message(), "viewer")
+        await service.apply_button(message(message_id=10, text="S01E01"), "later_card", ["50", "1"])
+        service.api.recent_watches.return_value = {1}
+        await service.poll()
+        assert "S01E02" in service.bot.send_message.call_args.args[1]
+        with session_scope() as session:
+            assert session.get(MyShowsDeferred, (100, 50)) is None
 
     asyncio.run(scenario())

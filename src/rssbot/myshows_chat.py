@@ -21,7 +21,7 @@ from aiogram.types import (
 from cryptography.fernet import Fernet, InvalidToken
 
 from .config import Settings
-from .db import Feed, MyShowsConnection, MyShowsProgress, User, session_scope
+from .db import Feed, MyShowsConnection, MyShowsDeferred, MyShowsProgress, User, session_scope
 from .myshows import FEED_TYPE
 
 logger = logging.getLogger(__name__)
@@ -144,6 +144,13 @@ def keyboard(*buttons: tuple[str, str]) -> InlineKeyboardMarkup:
     ])
 
 
+def episode_keyboard(show_id: int, episode_id: int) -> InlineKeyboardMarkup:
+    return keyboard(
+        ("✓ Просмотрено", f"watched:{show_id}:{episode_id}"),
+        ("Отложить", f"later_card:{show_id}:{episode_id}"),
+    )
+
+
 def next_episode(
     episodes: list[Episode], after: tuple[int, int], now: datetime,
 ) -> Episode | None:
@@ -165,6 +172,7 @@ class MyShows:
         self.prompts: dict[int, tuple[int, str, int, datetime]] = {}
         self.router = Router()
         self.router.message.register(self.menu, Command("myshows"))
+        self.router.message.register(self.later, Command("myshows_later"))
         self.router.message.register(self.reply, self.is_reply)
         self.router.callback_query.register(self.button, F.data.startswith("myshows-chat:"))
 
@@ -229,10 +237,30 @@ class MyShows:
             + ("Токен сохранён." if connection.token else "Включены уведомления. Можно добавить токен для галочек в MyShows."),
             reply_markup=keyboard(
                 ("Заменить токен" if connection.token else "Добавить токен", "token"),
+                ("Отложенные", "later"),
                 ("Обновить очередь", "sync"),
                 ("Отключить MyShows", "disconnect"),
             ),
         )
+
+    async def later(self, message: Message) -> None:
+        if message.from_user is not None and self.owns(message, message.from_user.id):
+            await self.show_deferred(message)
+
+    async def show_deferred(self, message: Message) -> None:
+        with session_scope() as session:
+            rows = session.query(MyShowsDeferred).filter_by(chat_id=message.chat.id).order_by(
+                MyShowsDeferred.show_id
+            ).all()
+        if not rows:
+            await message.answer("Отложенных серий MyShows пока нет.")
+            return
+        for row in rows:
+            await message.answer(
+                f'<a href="{BASE}/view/episode/{row.episode_id}/">{escape(row.title)}</a>',
+                reply_markup=keyboard(("Вернуть в очередь", f"resume:{row.show_id}:{row.episode_id}")),
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
 
     async def prompt(self, message: Message, kind: str, text: str, show_id: int = 0) -> None:
         sent = await message.answer(text, reply_markup=ForceReply())
@@ -344,15 +372,21 @@ class MyShows:
                     if mid is not None
                 ]
                 rows.delete()
+                session.query(MyShowsDeferred).filter_by(chat_id=chat_id).delete()
                 session.delete(session.get(MyShowsConnection, chat_id))
             self.prompts.pop(chat_id, None)
             for message_id in message_ids:
                 await self.clear_card(chat_id, message_id)
             await message.answer("MyShows отключён.")
+        elif action == "later":
+            await self.show_deferred(message)
         elif action == "sync":
             await self.sync(chat_id, repeat_setup=True)
             await message.answer("Очередь MyShows обновлена.")
-        elif action in {"start", "choose", "watched"} and args and all(arg.isdecimal() for arg in args):
+        elif (
+            action in {"start", "choose", "watched", "later_card", "resume"}
+            and args and all(arg.isdecimal() for arg in args)
+        ):
             show_id = int(args[0])
             if action in {"choose", "start"}:
                 with session_scope() as session:
@@ -365,6 +399,34 @@ class MyShows:
                 await self.set_start(message, show_id, f"S{args[1]}E{args[2]}")
             elif action == "watched" and len(args) == 2:
                 await self.mark_watched(message, connection, show_id, int(args[1]))
+            elif action == "later_card" and len(args) == 2:
+                await self.defer_card(message, show_id, int(args[1]))
+            elif action == "resume" and len(args) == 2:
+                await self.resume_card(message, show_id, int(args[1]))
+
+    async def defer_card(self, message: Message, show_id: int, episode_id: int) -> None:
+        chat_id = message.chat.id
+        with session_scope() as session:
+            progress = session.get(MyShowsProgress, (chat_id, show_id))
+            if progress is None or progress.notified_id != episode_id or progress.message_id != message.message_id:
+                return
+            session.merge(MyShowsDeferred(
+                chat_id=chat_id, show_id=show_id, episode_id=episode_id, title=message.text or "Серия MyShows",
+            ))
+            progress.message_id = progress.notified_id = None
+        await self.remove_episode_card(chat_id, message.message_id)
+
+    async def resume_card(self, message: Message, show_id: int, episode_id: int) -> None:
+        chat_id = message.chat.id
+        with session_scope() as session:
+            deferred = session.get(MyShowsDeferred, (chat_id, show_id))
+            if deferred is None or deferred.episode_id != episode_id:
+                return
+        await self.sync(chat_id, resume=(show_id, episode_id))
+        with session_scope() as session:
+            deferred = session.get(MyShowsDeferred, (chat_id, show_id))
+        if deferred is None:
+            await self.remove_episode_card(chat_id, message.message_id)
 
     async def set_start(self, message: Message, show_id: int, value: str) -> None:
         match = POSITION.fullmatch(value)
@@ -405,6 +467,7 @@ class MyShows:
 
     async def sync(
         self, chat_id: int, *, shows: list[dict] | None = None, repeat_setup: bool = False,
+        resume: tuple[int, int] | None = None,
     ) -> None:
         with session_scope() as session:
             connection = session.get(MyShowsConnection, chat_id)
@@ -414,6 +477,9 @@ class MyShows:
             shows = await self.api.watching(connection.login)
         active_ids = {show["show"]["id"] for show in shows}
         with session_scope() as session:
+            session.query(MyShowsDeferred).filter(
+                MyShowsDeferred.chat_id == chat_id, MyShowsDeferred.show_id.not_in(active_ids),
+            ).delete()
             inactive = [
                 row for row in session.query(MyShowsProgress).filter_by(chat_id=chat_id)
                 if row.show_id not in active_ids and (row.message_id or row.setup_message_id)
@@ -435,13 +501,18 @@ class MyShows:
         failed = False
         for row in shows:
             try:
-                await self.sync_show(chat_id, row, recent, repeat_setup)
+                if resume is not None and row["show"]["id"] != resume[0]:
+                    continue
+                await self.sync_show(chat_id, row, recent, repeat_setup, resume[1] if resume else None)
             except MyShowsError:
                 failed = True
         if failed:
             raise MyShowsError
 
-    async def sync_show(self, chat_id: int, show: dict, recent: set[int], repeat_setup: bool) -> None:
+    async def sync_show(
+        self, chat_id: int, show: dict, recent: set[int], repeat_setup: bool,
+        resume_episode_id: int | None = None,
+    ) -> None:
         show_id = show["show"]["id"]
         title = show["show"]["title"]
         with session_scope() as session:
@@ -484,28 +555,49 @@ class MyShows:
                 row = session.get(MyShowsProgress, (chat_id, show_id))
                 row.season, row.number = after
         episode = next_episode(episodes, after, datetime.now(timezone.utc))
+        with session_scope() as session:
+            deferred = session.get(MyShowsDeferred, (chat_id, show_id))
+            if deferred is not None:
+                deferred_episode = next((entry for entry in episodes if entry.id == deferred.episode_id), None)
+                if deferred_episode is None or (deferred_episode.season, deferred_episode.number) <= after:
+                    session.delete(deferred)
+                    deferred = None
+        if deferred is not None and deferred.episode_id != resume_episode_id:
+            return
         if progress.message_id is not None and (episode is None or episode.id != progress.notified_id):
             if any(
                 entry.id == progress.notified_id and (entry.season, entry.number) <= after
                 for entry in episodes
             ):
-                await self.remove_watched_card(chat_id, progress.message_id)
+                await self.remove_episode_card(chat_id, progress.message_id)
             else:
                 await self.clear_card(chat_id, progress.message_id)
             with session_scope() as session:
                 row = session.get(MyShowsProgress, (chat_id, show_id))
                 row.message_id = row.notified_id = None
-        if episode is None or episode.id == progress.notified_id:
+        if episode is None:
+            return
+        if episode.id == progress.notified_id:
+            if repeat_setup and progress.message_id is not None:
+                try:
+                    await self.bot.edit_message_reply_markup(
+                        chat_id=chat_id, message_id=progress.message_id,
+                        reply_markup=episode_keyboard(show_id, episode.id),
+                    )
+                except TelegramAPIError:
+                    pass
             return
         card_title = f"{title} · {episode.position} · {episode.title}"
         sent = await self.bot.send_message(
             chat_id, f'<a href="{BASE}/view/episode/{episode.id}/">{escape(card_title)}</a>',
-            reply_markup=keyboard(("✓ Просмотрено", f"watched:{show_id}:{episode.id}")),
+            reply_markup=episode_keyboard(show_id, episode.id),
             link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
         with session_scope() as session:
             row = session.get(MyShowsProgress, (chat_id, show_id))
             row.message_id, row.notified_id = sent.message_id, episode.id
+            if deferred is not None:
+                session.delete(deferred)
 
     async def clear_card(self, chat_id: int, message_id: int) -> None:
         try:
@@ -513,7 +605,7 @@ class MyShows:
         except TelegramAPIError:
             pass
 
-    async def remove_watched_card(self, chat_id: int, message_id: int) -> None:
+    async def remove_episode_card(self, chat_id: int, message_id: int) -> None:
         try:
             await self.bot.delete_message(chat_id=chat_id, message_id=message_id)
         except TelegramAPIError:
@@ -543,5 +635,5 @@ class MyShows:
             row = session.get(MyShowsProgress, (chat_id, show_id))
             row.season, row.number = episode.season, episode.number
             row.message_id = row.notified_id = None
-        await self.remove_watched_card(chat_id, message.message_id)
+        await self.remove_episode_card(chat_id, message.message_id)
         await self.sync(chat_id, shows=shows)
