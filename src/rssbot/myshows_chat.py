@@ -485,7 +485,13 @@ class MyShows:
                 row.season, row.number = after
         episode = next_episode(episodes, after, datetime.now(timezone.utc))
         if progress.message_id is not None and (episode is None or episode.id != progress.notified_id):
-            await self.clear_card(chat_id, progress.message_id)
+            if any(
+                entry.id == progress.notified_id and (entry.season, entry.number) <= after
+                for entry in episodes
+            ):
+                await self.remove_watched_card(chat_id, progress.message_id)
+            else:
+                await self.clear_card(chat_id, progress.message_id)
             with session_scope() as session:
                 row = session.get(MyShowsProgress, (chat_id, show_id))
                 row.message_id = row.notified_id = None
@@ -506,6 +512,13 @@ class MyShows:
             await self.bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id)
         except TelegramAPIError:
             pass
+
+    async def remove_watched_card(self, chat_id: int, message_id: int) -> None:
+        try:
+            await self.bot.delete_message(chat_id=chat_id, message_id=message_id)
+        except TelegramAPIError:
+            # Telegram may refuse to delete older messages.
+            await self.clear_card(chat_id, message_id)
 
     async def mark_watched(
         self, message: Message, connection: MyShowsConnection, show_id: int, episode_id: int,
@@ -530,7 +543,5 @@ class MyShows:
             row = session.get(MyShowsProgress, (chat_id, show_id))
             row.season, row.number = episode.season, episode.number
             row.message_id = row.notified_id = None
-        await self.clear_card(chat_id, message.message_id)
-        if connection.token:
-            await message.answer("Отметка отправлена в MyShows. Подтверждение зависит от настроек автоотметок.")
+        await self.remove_watched_card(chat_id, message.message_id)
         await self.sync(chat_id, shows=shows)

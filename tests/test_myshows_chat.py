@@ -4,6 +4,8 @@ from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock
 
 import pytest
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import DeleteMessage
 from cryptography.fernet import Fernet
 
 from rssbot.config import Settings
@@ -21,7 +23,7 @@ EPISODES = [Episode(i, 1, i, f"Name {i}", AIRED) for i in range(1, 4)]
 def integration(tmp_path):
     init_engine(tmp_path / "bot.sqlite")
     send = AsyncMock(side_effect=[Obj(message_id=i) for i in range(10, 50)])
-    bot = Obj(send_message=send, edit_message_reply_markup=AsyncMock())
+    bot = Obj(send_message=send, edit_message_reply_markup=AsyncMock(), delete_message=AsyncMock())
     settings = Settings(
         TELEGRAM_BOT_TOKEN="123456:TEST_ONLY_NO_NETWORK",
         MYSHOWS_TOKEN_KEY=Fernet.generate_key().decode(),
@@ -67,8 +69,13 @@ def test_one_card_at_a_time_and_remote_failure_is_retryable(integration):
         with session_scope() as session:
             assert session.get(MyShowsProgress, (100, 50)).notified_id == 1
 
+        service.bot.delete_message.assert_not_awaited()
+
         service.api.mark.side_effect = None
-        await service.mark_watched(message(message_id=10), connection, 50, 1)
+        card = message(message_id=10)
+        await service.mark_watched(card, connection, 50, 1)
+        service.bot.delete_message.assert_awaited_once_with(chat_id=100, message_id=10)
+        card.answer.assert_not_awaited()
         assert service.api.mark.call_args.args == (token, 50, EPISODES[0])
         assert "S01E02" in service.bot.send_message.call_args.args[1]
         await service.mark_watched(message(message_id=10), connection, 50, 1)
@@ -190,3 +197,20 @@ def test_chat_setup_disables_only_legacy_myshows_feed(integration):
     with session_scope() as session:
         assert session.query(Feed).filter_by(type=FEED_TYPE).one().enabled is False
         assert session.query(Feed).filter_by(type="event_ics").one().enabled is True
+
+
+def test_sync_removes_watched_card_or_disables_button_if_deletion_is_refused(integration):
+    service = integration
+    service.bot.delete_message.side_effect = TelegramBadRequest(
+        method=DeleteMessage(chat_id=100, message_id=10), message="message can't be deleted"
+    )
+
+    async def scenario():
+        await service.connect(message(), "viewer")
+        service.api.recent_watches.return_value = {1}
+        await service.sync(100)
+        service.bot.delete_message.assert_awaited_once_with(chat_id=100, message_id=10)
+        service.bot.edit_message_reply_markup.assert_awaited_once_with(chat_id=100, message_id=10)
+        assert "S01E02" in service.bot.send_message.call_args.args[1]
+
+    asyncio.run(scenario())
