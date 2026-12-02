@@ -40,6 +40,26 @@ class User(Base):
     feeds: Mapped[Iterable["Feed"]] = relationship("Feed", back_populates="user")
 
 
+class MyShowsConnection(Base):
+    __tablename__ = "myshows_connections"
+
+    chat_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    login: Mapped[str] = mapped_column(String(64), nullable=False)
+    token: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+
+class MyShowsProgress(Base):
+    __tablename__ = "myshows_progress"
+
+    chat_id: Mapped[int] = mapped_column(ForeignKey("myshows_connections.chat_id"), primary_key=True)
+    show_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    season: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    number: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    setup_message_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    notified_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    message_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+
+
 class Feed(Base):
     __tablename__ = "feeds"
 

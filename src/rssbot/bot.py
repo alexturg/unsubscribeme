@@ -28,7 +28,7 @@ from aiogram.types import (
 )
 
 from .config import Settings
-from .db import Delivery, Feed, FeedBaseline, FeedRule, Item, Session, User, session_scope
+from .db import Delivery, Feed, FeedBaseline, FeedRule, Item, MyShowsConnection, Session, User, session_scope
 from .db import CardEntry, CardMessage, delete_feed_data
 from .cards import (
     advance_someday_view,
@@ -154,7 +154,8 @@ async def cmd_start(message: Message) -> None:
         "   Или просто отправь ссылку, чтобы сохранить её карточкой.\n"
         "2) Проверь список: /list\n"
         "3) Настрой режим/фильтры: /setmode, /setfilter\n\n"
-        "<b>События:</b> /addeventsource, /addics, /addevents, /addmyshows\n"
+        "<b>MyShows:</b> /myshows\n"
+        "<b>События:</b> /addeventsource, /addics, /addevents\n"
         "<b>AI:</b> /ai, /audio, /transcribe, /bullshit\n"
         "<b>Управление:</b> /remove, /mute, /unmute, /digest, /someday"
     )
@@ -2167,6 +2168,11 @@ async def cmd_addeventsource(message: Message) -> None:
 @router.message(Command("addmyshows"))
 @_delete_management_command
 async def cmd_addmyshows(message: Message) -> None:
+    with session_scope() as session:
+        connected = session.get(MyShowsConnection, message.chat.id) is not None
+    if connected:
+        await message.answer("Подключение MyShows уже настроено. Управляй им через /myshows.")
+        return
     client = DEPS.scheduler.myshows
     if message.chat.type != "private" or not _is_allowed(message.chat.id):
         await message.answer("MyShows подключается в личном чате с ботом.")

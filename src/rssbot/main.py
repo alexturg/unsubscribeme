@@ -12,6 +12,7 @@ from .config import Settings, ensure_data_dir
 from .db import Feed, init_engine, session_scope
 from .scheduler import BotScheduler
 from .myshows import FEED_TYPE as MYSHOWS_FEED_TYPE
+from .myshows_chat import MyShows
 from .rss import fetch_and_store_recent
 from . import web as webui
 from aiohttp import web
@@ -34,10 +35,15 @@ async def app() -> None:
     scheduler = BotScheduler(bot, settings)
     set_deps(settings, scheduler)
 
+    myshows = MyShows(bot, settings)
+    dp.include_router(myshows.router)
     dp.include_router(router)
 
     # Start scheduler
     scheduler.start()
+    scheduler.scheduler.add_job(
+        myshows.poll, "cron", hour=3, id="myshows-chat-poll", coalesce=True, max_instances=1,
+    )
 
     # Schedule polling for existing enabled feeds
     with session_scope() as s:

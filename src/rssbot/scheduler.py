@@ -203,11 +203,8 @@ class BotScheduler:
 
     async def _send_event_start_message(
         self, chat_id: int, title: str, link: str, item_id: Optional[int] = None,
-        *, show_start_prefix: bool = True,
     ) -> tuple[str, Optional[str]]:
         text = linked_title(title, link)
-        if show_start_prefix:
-            text = f"Старт трансляции: {text}"
         try:
             card_id = ensure_item_card(chat_id, item_id) if item_id is not None else None
             rows = (
@@ -450,7 +447,7 @@ class BotScheduler:
                 event_key_v = event_key
 
             status, error = await self._send_event_start_message(
-                chat_id, title, link, item_id_v, show_start_prefix=feed_type != "event_ics"
+                chat_id, title, link, item_id_v
             )
             with session_scope() as s:
                 s.add(

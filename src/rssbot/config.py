@@ -21,6 +21,8 @@ class Settings(BaseSettings):
         description="OpenAI API key (used for /ai in openai mode)",
     )
 
+    MYSHOWS_TOKEN_KEY: Optional[SecretStr] = Field(default=None)
+
     # Comma-separated list of chat ids allowed to interact with the bot.
     ALLOWED_CHAT_IDS: Optional[str] = Field(
         default=None, description="Comma-separated chat IDs allowed to control the bot"
