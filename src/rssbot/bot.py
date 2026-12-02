@@ -44,6 +44,7 @@ from .cards import (
     video_preview_options,
 )
 from .scheduler import BotScheduler, is_digest_source
+from .myshows import FEED_TYPE as MYSHOWS_FEED_TYPE, SOURCE_URL as MYSHOWS_SOURCE_URL, MyShowsError, card_episode
 from .digest_schedule import digest_day_label, parse_digest_day
 from .rss import fetch_and_store_event_source, fetch_and_store_latest_item
 from .web_summarize import _is_reddit_host, fetch_webpage_content
@@ -153,7 +154,7 @@ async def cmd_start(message: Message) -> None:
         "   Или просто отправь ссылку, чтобы сохранить её карточкой.\n"
         "2) Проверь список: /list\n"
         "3) Настрой режим/фильтры: /setmode, /setfilter\n\n"
-        "<b>События:</b> /addeventsource, /addics, /addevents\n"
+        "<b>События:</b> /addeventsource, /addics, /addevents, /addmyshows\n"
         "<b>AI:</b> /ai, /audio, /transcribe, /bullshit\n"
         "<b>Управление:</b> /remove, /mute, /unmute, /digest, /someday"
     )
@@ -1457,6 +1458,37 @@ async def cb_mark_seen(callback: CallbackQuery) -> None:
         await callback.answer("Не удалось удалить сообщение.", show_alert=True)
 
 
+@router.callback_query(F.data.startswith("myshows:watched:"))
+async def cb_myshows_watched(callback: CallbackQuery) -> None:
+    message = callback.message
+    if message is None or not _is_allowed(message.chat.id):
+        await callback.answer("Доступ запрещён.", show_alert=True)
+        return
+    chat_id = message.chat.id
+    client = DEPS.scheduler.myshows
+    if client is None or not client.allows(chat_id):
+        await callback.answer("MyShows не подключён.", show_alert=True)
+        return
+    try:
+        card_id = int(callback.data.removeprefix("myshows:watched:"))
+    except ValueError:
+        await callback.answer("Некорректная кнопка.", show_alert=True)
+        return
+    episode = card_episode(chat_id, card_id)
+    if episode is None:
+        await callback.answer("Запись недоступна.", show_alert=True)
+        return
+    feed_id, episode_id = episode
+    try:
+        await client.check_episode(episode_id)
+    except MyShowsError as exc:
+        await callback.answer(f"{exc} Можно повторить.", show_alert=True)
+        return
+
+    await DEPS.scheduler._enqueue_feed_poll(feed_id)
+    await _finish_card_choice(callback, card_id, "done", label="Отмечено в MyShows ✓")
+
+
 @router.callback_query(F.data.startswith("card:"))
 async def cb_card_choice(callback: CallbackQuery) -> None:
     message = callback.message
@@ -1472,6 +1504,13 @@ async def cb_card_choice(callback: CallbackQuery) -> None:
     if status not in {"done", "skipped", "someday"}:
         await callback.answer("Некорректная кнопка.", show_alert=True)
         return
+    await _finish_card_choice(callback, card_id, status)
+
+
+async def _finish_card_choice(
+    callback: CallbackQuery, card_id: int, status: str, label: Optional[str] = None
+) -> None:
+    message = callback.message
     found, message_ids = choose_card(message.chat.id, card_id, status)
     if not found:
         await callback.answer("Запись недоступна.", show_alert=True)
@@ -1489,7 +1528,7 @@ async def cb_card_choice(callback: CallbackQuery) -> None:
         await message.delete()
     except Exception:
         failed = True
-    label = {"done": "Отмечено ✓", "skipped": "Пропущено", "someday": "Добавлено в Someday"}[status]
+    label = label or {"done": "Отмечено ✓", "skipped": "Пропущено", "someday": "Добавлено в Someday"}[status]
     await callback.answer(label if not failed else f"{label}, но не все сообщения удалось удалить.", show_alert=failed)
 
 
@@ -2125,6 +2164,39 @@ async def cmd_addeventsource(message: Message) -> None:
     await _create_event_source_feed_reply(message, user_id, url, label, interval, source_type=source_type)
 
 
+@router.message(Command("addmyshows"))
+@_delete_management_command
+async def cmd_addmyshows(message: Message) -> None:
+    client = DEPS.scheduler.myshows
+    if message.chat.type != "private" or not _is_allowed(message.chat.id):
+        await message.answer("MyShows подключается в личном чате с ботом.")
+        return
+    if client is None or not client.allows(message.chat.id):
+        await message.answer("Укажи настройки MyShows в окружении тестового бота.")
+        return
+    try:
+        await client.unwatched()
+    except MyShowsError as exc:
+        await message.answer(str(exc))
+        return
+    user_id = _ensure_user_id(message)
+    interval = max(1, DEPS.settings.DEFAULT_POLL_INTERVAL_MIN)
+    with session_scope() as session:
+        feed = session.query(Feed).filter_by(user_id=user_id, type=MYSHOWS_FEED_TYPE).first()
+        if feed is None:
+            feed = Feed(user_id=user_id, type=MYSHOWS_FEED_TYPE, url=MYSHOWS_SOURCE_URL, name="MyShows")
+            session.add(feed)
+        feed.enabled = True
+        feed.mode = "immediate"
+        feed.poll_interval_min = interval
+        session.flush()
+        feed_id = feed.id
+
+    DEPS.scheduler.schedule_feed_poll(feed_id, interval)
+    await DEPS.scheduler._enqueue_feed_poll(feed_id)
+    await message.answer(f"MyShows подключён (id={feed_id}).")
+
+
 @router.message(Command("addics"))
 @_delete_management_command
 async def cmd_addics(message: Message) -> None:
@@ -2470,6 +2542,9 @@ async def cmd_setmode(message: Message) -> None:
         feed = s.get(Feed, feed_id)
         if not feed or feed.user_id != user_id:
             await message.answer("Лента не найдена.")
+            return
+        if feed.type == MYSHOWS_FEED_TYPE and mode != "immediate":
+            await message.answer("MyShows поддерживает только режим immediate.")
             return
         feed.mode = mode
         if mode == "digest":
