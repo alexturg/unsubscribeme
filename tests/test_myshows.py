@@ -8,7 +8,7 @@ from cryptography.fernet import Fernet
 
 from rssbot.config import Settings
 from rssbot.db import MyShowsConnection, MyShowsProgress, init_engine, session_scope
-from rssbot.myshows import Episode, MyShows, MyShowsAPI, RejectedToken
+from rssbot.myshows import Episode, MyShows, MyShowsAPI, RejectedToken, TokenStorageError
 
 
 AIRED = datetime(2000, 1, 1, tzinfo=timezone.utc)
@@ -25,6 +25,7 @@ def integration(tmp_path):
         TELEGRAM_BOT_TOKEN="123456:TEST_ONLY_NO_NETWORK",
         MYSHOWS_TOKEN_KEY=Fernet.generate_key().decode(),
         ALLOWED_CHAT_IDS="",
+        DB_PATH=tmp_path / "bot.sqlite",
     )
     service = MyShows(bot, settings)
     service.api = Obj(
@@ -140,3 +141,36 @@ def test_scrobble_payload_and_catalog_filters():
     episodes = asyncio.run(api.episodes(50))
     assert [episode.id for episode in episodes] == [2]
     assert episodes[0].aired_at is not None
+
+
+def test_automatically_created_key_survives_restart(integration):
+    service = integration
+    service.configured_key = None
+    assert not service.key_path.exists()
+
+    async def save():
+        await service.connect(message(), "viewer")
+        service.api.check.side_effect = RejectedToken
+        with pytest.raises(RejectedToken):
+            await service.save_token(message(), "bad-token")
+        assert not service.key_path.exists()
+        service.api.check.side_effect = None
+        await service.save_token(message(), "good-token")
+
+    asyncio.run(save())
+    assert service.key_path.stat().st_mode & 0o777 == 0o600
+    original = service.key_path.read_bytes()
+    restarted = MyShows(service.bot, Settings(
+        TELEGRAM_BOT_TOKEN="123456:TEST_ONLY_NO_NETWORK",
+        MYSHOWS_TOKEN_KEY=None,
+        DB_PATH=service.key_path.parent / "bot.sqlite",
+    ))
+    with session_scope() as session:
+        token = session.get(MyShowsConnection, 100).token
+    assert restarted.token_cipher().decrypt(token.encode()) == b"good-token"
+    assert service.key_path.read_bytes() == original
+
+    service.key_path.unlink()
+    with pytest.raises(TokenStorageError):
+        restarted.token_cipher(create=True)
+    assert not service.key_path.exists()

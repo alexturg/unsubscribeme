@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import re
+import stat
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from html import escape
+from tempfile import NamedTemporaryFile
 from weakref import WeakValueDictionary
 
 import aiohttp
@@ -31,6 +34,10 @@ class MyShowsError(Exception):
 
 
 class RejectedToken(MyShowsError):
+    pass
+
+
+class TokenStorageError(MyShowsError):
     pass
 
 
@@ -151,18 +158,52 @@ class MyShows:
         self.bot = bot
         self.allowed = settings.allowed_chat_ids()
         self.api = MyShowsAPI()
-        self.cipher = None
-        if settings.MYSHOWS_TOKEN_KEY is not None:
-            try:
-                self.cipher = Fernet(settings.MYSHOWS_TOKEN_KEY.get_secret_value().encode("ascii"))
-            except ValueError:
-                logger.error("MYSHOWS_TOKEN_KEY is invalid; Scrobble writes are disabled")
+        self.configured_key = settings.MYSHOWS_TOKEN_KEY
+        self.key_path = settings.DB_PATH.with_name(f".{settings.DB_PATH.name}.myshows-key")
         self.locks: WeakValueDictionary[int, asyncio.Lock] = WeakValueDictionary()
         self.prompts: dict[int, tuple[int, str, int, datetime]] = {}
         self.router = Router()
         self.router.message.register(self.menu, Command("myshows"))
         self.router.message.register(self.reply, self.is_reply)
         self.router.callback_query.register(self.button, F.data.startswith("myshows:"))
+
+    def token_cipher(self, *, create: bool = False) -> Fernet:
+        key = self.configured_key.get_secret_value() if self.configured_key is not None else ""
+        try:
+            if key:
+                return Fernet(key.encode("ascii"))
+            try:
+                return self.read_token_key()
+            except FileNotFoundError:
+                if not create:
+                    raise
+            with session_scope() as session:
+                existing = session.query(MyShowsConnection.chat_id).filter(
+                    MyShowsConnection.token.is_not(None)
+                ).first()
+            if existing is not None:
+                # A replacement key would leave existing tokens unreadable.
+                return self.read_token_key()
+            # Publish a complete, mode-0600 key without overwriting a concurrent writer.
+            with NamedTemporaryFile(dir=self.key_path.parent, prefix=".myshows-key-") as temp:
+                temp.write(Fernet.generate_key() + b"\n")
+                temp.flush()
+                os.fsync(temp.fileno())
+                try:
+                    os.link(temp.name, self.key_path)
+                except FileExistsError:
+                    pass
+            return self.read_token_key()
+        except (OSError, ValueError) as exc:
+            logger.warning("MyShows key unavailable (%s)", type(exc).__name__)
+            raise TokenStorageError from exc
+
+    def read_token_key(self) -> Fernet:
+        with os.fdopen(os.open(self.key_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+                raise PermissionError("MyShows key requires an owner-only regular file")
+            return Fernet(file.read(128).strip())
 
     def owns(self, message: Message, user_id: int) -> bool:
         return message.chat.type == "private" and user_id == message.chat.id and (
@@ -227,7 +268,9 @@ class MyShows:
                     await self.set_start(message, show_id, value)
             except RejectedToken:
                 await message.answer("MyShows отклонил токен. Проверь его и попробуй снова через /myshows.")
-            except (MyShowsError, InvalidToken):
+            except (TokenStorageError, InvalidToken):
+                await message.answer("Ключ хранения токенов недоступен. Проверь конфигурацию сервера.")
+            except MyShowsError:
                 await message.answer("Не удалось завершить запрос MyShows. Попробуй снова через /myshows.")
 
     async def connect(self, message: Message, login: str) -> None:
@@ -246,17 +289,16 @@ class MyShows:
         await self.sync(message.chat.id, shows=shows)
 
     async def save_token(self, message: Message, token: str) -> None:
-        if self.cipher is None:
-            return
         if not re.fullmatch(r"[!-~]{1,512}", token):
             await self.prompt(message, "token", "Отправь только Scrobble-токен из MyShows.")
             return
         await self.api.check(token)
+        cipher = self.token_cipher(create=True)
         with session_scope() as session:
             connection = session.get(MyShowsConnection, message.chat.id)
             if connection is None:
                 return
-            connection.token = self.cipher.encrypt(token.encode("ascii")).decode("ascii")
+            connection.token = cipher.encrypt(token.encode("ascii")).decode("ascii")
         await message.answer("MyShows принял токен. Проверь, что он от аккаунта с указанным логином.")
 
     async def button(self, callback: CallbackQuery) -> None:
@@ -272,7 +314,9 @@ class MyShows:
                 await self.apply_button(message, action, args)
         except RejectedToken:
             await message.answer("MyShows отклонил токен. Замени его через /myshows и повтори отметку.")
-        except (MyShowsError, InvalidToken):
+        except (TokenStorageError, InvalidToken):
+            await message.answer("Ключ хранения токенов недоступен. Проверь конфигурацию сервера.")
+        except MyShowsError:
             await message.answer("Запрос MyShows не завершился. Попробуй снова через /myshows.")
 
     async def apply_button(self, message: Message, action: str, args: list[str]) -> None:
@@ -284,10 +328,7 @@ class MyShows:
                 await self.prompt(message, "login", "Ответь на это сообщение логином MyShows.")
             return
         if action == "token":
-            if self.cipher is None:
-                await message.answer("Хранение токенов пока не настроено на сервере.")
-            else:
-                await self.prompt(message, "token", "Ответь на это сообщение Scrobble-токеном профиля MyShows.")
+            await self.prompt(message, "token", "Ответь на это сообщение Scrobble-токеном профиля MyShows.")
         elif action == "disconnect":
             with session_scope() as session:
                 rows = session.query(MyShowsProgress).filter_by(chat_id=chat_id)
@@ -476,9 +517,7 @@ class MyShows:
         if episode is None or (episode.season, episode.number) <= (row.season, row.number):
             return
         if connection.token:
-            if self.cipher is None:
-                raise MyShowsError
-            token = self.cipher.decrypt(connection.token.encode("ascii")).decode("ascii")
+            token = self.token_cipher().decrypt(connection.token.encode("ascii")).decode("ascii")
             await self.api.mark(token, show_id, episode)
         with session_scope() as session:
             row = session.get(MyShowsProgress, (chat_id, show_id))
