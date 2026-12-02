@@ -11,6 +11,7 @@ from .bot import router, set_deps
 from .config import Settings, ensure_data_dir
 from .db import Feed, init_engine, session_scope
 from .scheduler import BotScheduler
+from .myshows import FEED_TYPE as MYSHOWS_FEED_TYPE
 from .rss import fetch_and_store_recent
 from . import web as webui
 from aiohttp import web
@@ -30,7 +31,7 @@ async def app() -> None:
     )
     dp = Dispatcher()
 
-    scheduler = BotScheduler(bot)
+    scheduler = BotScheduler(bot, settings)
     set_deps(settings, scheduler)
 
     dp.include_router(router)
@@ -40,10 +41,11 @@ async def app() -> None:
 
     # Schedule polling for existing enabled feeds
     with session_scope() as s:
-        feed_ids = [f.id for f in s.query(Feed).filter(Feed.enabled == True).all()]
-        for fid in feed_ids:
-            feed = s.get(Feed, fid)
+        feed_ids = []
+        for feed in s.query(Feed).filter(Feed.enabled == True).all():
             scheduler.schedule_feed_poll(feed.id, feed.poll_interval_min)
+            if feed.type != MYSHOWS_FEED_TYPE:
+                feed_ids.append(feed.id)
 
     # Optional backfill on startup (store last N unseen items without sending)
     backfill_n = settings.BACKFILL_ON_START_N

@@ -17,6 +17,7 @@ from .db import Delivery, Feed, Item, User, session_scope, FeedBaseline
 from .rules import Content, matches_rules
 from .rss import compute_available_at, event_identity_hash, fetch_and_store_event_source, fetch_and_store_feed
 from .config import Settings
+from .myshows import FEED_TYPE as MYSHOWS_FEED_TYPE, MyShowsClient, delivery_candidates
 from .cards import choice_keyboard, ensure_item_card, linked_title, register_card_message
 from .youtube_context import video_duration_for_link
 
@@ -39,7 +40,7 @@ def _to_utc_aware(dt: Optional[datetime]) -> Optional[datetime]:
 
 def is_digest_source(feed: Feed) -> bool:
     return (feed.type or "").strip().lower() not in {
-        "event_json", "event_ics", "event_manual"
+        "event_json", "event_ics", "event_manual", MYSHOWS_FEED_TYPE
     }
 
 
@@ -66,8 +67,9 @@ def _with_mark_seen_button(
 
 
 class BotScheduler:
-    def __init__(self, bot: Bot) -> None:
+    def __init__(self, bot: Bot, settings: Settings | None = None) -> None:
         self.ctx = BotContext(bot=bot)
+        self.myshows = MyShowsClient(settings) if settings is not None else None
         self.scheduler = AsyncIOScheduler(timezone="UTC")
 
     def start(self) -> None:
@@ -154,6 +156,9 @@ class BotScheduler:
                 return
             feed_type = (feed.type or "").strip().lower()
 
+        if feed_type == MYSHOWS_FEED_TYPE:
+            await self._poll_myshows(feed_id)
+            return
         if feed_type in {"event_json", "event_ics", "event_manual"}:
             if feed_type in {"event_json", "event_ics"}:
                 await fetch_and_store_event_source(feed_id)
@@ -165,10 +170,44 @@ class BotScheduler:
         for item_id in await fetch_and_store_feed(feed_id):
             await self._maybe_deliver_immediate(item_id)
 
+    async def _poll_myshows(self, feed_id: int) -> None:
+        with session_scope() as session:
+            feed = session.get(Feed, feed_id)
+            if feed is None or not feed.enabled or feed.mode != "immediate":
+                return
+            chat_id = feed.user.chat_id
+            user_id = feed.user_id
+        if self.myshows is None or not self.myshows.allows(chat_id):
+            return
+        episodes = await self.myshows.unwatched()
+        for item_id, episode in delivery_candidates(feed_id, episodes):
+            with session_scope() as session:
+                sent = session.query(Delivery.id).filter_by(
+                    item_id=item_id, channel="immediate", status="ok"
+                ).first()
+            if sent:
+                continue
+            card_id = ensure_item_card(chat_id, item_id)
+            keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="✓", callback_data=f"myshows:watched:{card_id}"),
+            ]])
+            message = await self.ctx.bot.send_message(
+                chat_id=chat_id, text=linked_title(episode.title, episode.link), reply_markup=keyboard
+            )
+            register_card_message(card_id, chat_id, getattr(message, "message_id", None))
+            with session_scope() as session:
+                session.add(Delivery(
+                    item_id=item_id, feed_id=feed_id, user_id=user_id,
+                    channel="immediate", status="ok",
+                ))
+
     async def _send_event_start_message(
-        self, chat_id: int, title: str, link: str, item_id: Optional[int] = None
+        self, chat_id: int, title: str, link: str, item_id: Optional[int] = None,
+        *, show_start_prefix: bool = True,
     ) -> tuple[str, Optional[str]]:
-        text = f"Старт трансляции: {linked_title(title, link)}"
+        text = linked_title(title, link)
+        if show_start_prefix:
+            text = f"Старт трансляции: {text}"
         try:
             card_id = ensure_item_card(chat_id, item_id) if item_id is not None else None
             rows = (
@@ -410,7 +449,9 @@ class BotScheduler:
                 link = item.link or ""
                 event_key_v = event_key
 
-            status, error = await self._send_event_start_message(chat_id, title, link, item_id_v)
+            status, error = await self._send_event_start_message(
+                chat_id, title, link, item_id_v, show_start_prefix=feed_type != "event_ics"
+            )
             with session_scope() as s:
                 s.add(
                     Delivery(

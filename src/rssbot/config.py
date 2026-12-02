@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import List, Optional
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -25,6 +25,12 @@ class Settings(BaseSettings):
     ALLOWED_CHAT_IDS: Optional[str] = Field(
         default=None, description="Comma-separated chat IDs allowed to control the bot"
     )
+
+    # One MyShows account per bot process, bound to a private Telegram chat.
+    MYSHOWS_CHAT_ID: Optional[int] = Field(default=None, gt=0)
+    MYSHOWS_LOGIN: Optional[str] = None
+    MYSHOWS_PASSWORD: Optional[SecretStr] = None
+    MYSHOWS_TOKEN: Optional[SecretStr] = None
 
     # Default timezone for digest scheduling (IANA TZ name, e.g., Europe/Moscow)
     TZ: str = Field(default="UTC", description="Default timezone for digests and scheduling")
