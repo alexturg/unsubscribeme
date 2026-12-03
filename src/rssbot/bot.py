@@ -1543,16 +1543,20 @@ def _someday_markup(view_id: int, page: int, cards: list[CardEntry], has_more: b
     for number, card in enumerate(cards, start=1):
         row = [
             InlineKeyboardButton(text=f"✓ {number}", callback_data=f"sm:a:{view_id}:{page}:{card.id}:d"),
-            InlineKeyboardButton(text=f"Skip {number}", callback_data=f"sm:a:{view_id}:{page}:{card.id}:s"),
         ]
-        if card.kind == MYSHOWS_CHAT_CARD_KIND:
+        if card.kind in SOMEDAY_SERIES_KINDS:
+            if card.kind == MYSHOWS_CHAT_CARD_KIND:
+                row.append(InlineKeyboardButton(
+                    text=f"Вернуть в очередь {number}", callback_data=f"sm:a:{view_id}:{page}:{card.id}:r",
+                ))
+        else:
             row.append(InlineKeyboardButton(
-                text=f"Вернуть {number}", callback_data=f"sm:a:{view_id}:{page}:{card.id}:r",
+                text=f"Skip {number}", callback_data=f"sm:a:{view_id}:{page}:{card.id}:s",
             ))
-        if _single_http_link(card.link or ""):
-            row.append(
-                InlineKeyboardButton(text=f"AI {number}", callback_data=f"sm:ai:{view_id}:{page}:{card.id}")
-            )
+            if _single_http_link(card.link or ""):
+                row.append(InlineKeyboardButton(
+                    text=f"AI {number}", callback_data=f"sm:ai:{view_id}:{page}:{card.id}",
+                ))
         if card.kind == "ai" and card.body:
             row.append(InlineKeyboardButton(text=f"Подробнее {number}", callback_data=f"sm:d:{card.id}"))
         rows.append(row)
@@ -1672,7 +1676,7 @@ async def cb_someday(callback: CallbackQuery) -> None:
             view_id, page, card_id = (int(value) for value in parts[2:5])
             current = get_someday_page(user_id, view_id, page)
             card = next((entry for entry in current[0] if entry.id == card_id), None) if current else None
-            link = _single_http_link(card.link or "") if card else None
+            link = _single_http_link(card.link or "") if card and card.kind not in SOMEDAY_SERIES_KINDS else None
             if not link:
                 await callback.answer("Запись недоступна. Откройте /someday снова.", show_alert=True)
                 return
@@ -1688,7 +1692,7 @@ async def cb_someday(callback: CallbackQuery) -> None:
                     reply_markup=reply_markup,
                 )
 
-            if await _run_ai_summary(message.chat.id, link, None, _send_text) and card.kind != MYSHOWS_CHAT_CARD_KIND:
+            if await _run_ai_summary(message.chat.id, link, None, _send_text):
                 choose_card(message.chat.id, card_id, "done")
                 await _show_someday_page(message, user_id, view_id, page, edit=True)
             return
@@ -1708,6 +1712,9 @@ async def cb_someday(callback: CallbackQuery) -> None:
             card = next((entry for entry in current[0] if entry.id == card_id), None) if current else None
             if card is None:
                 await callback.answer("Список изменился. Откройте /someday снова.", show_alert=True)
+                return
+            if status == "skipped" and card.kind in SOMEDAY_SERIES_KINDS:
+                await callback.answer("Откройте /someday снова, чтобы обновить кнопки.", show_alert=True)
                 return
             if card.kind == MYSHOWS_CHAT_CARD_KIND:
                 service = DEPS.myshows_chat

@@ -243,7 +243,9 @@ def test_episode_and_video_share_someday_and_episode_can_be_resumed(integration)
         episode = cards[1]
         markup = bot_handlers._someday_markup(view, 1, cards, has_more)
         resume = f"sm:a:{view}:1:{episode.id}:r"
-        assert any(button.callback_data == resume for button in markup.inline_keyboard[1])
+        assert [button.text for button in markup.inline_keyboard[0]] == ["✓ 1", "Skip 1", "AI 1"]
+        assert [button.text for button in markup.inline_keyboard[1]] == ["✓ 2", "Вернуть в очередь 2"]
+        assert markup.inline_keyboard[1][1].callback_data == resume
         assert not await service.choose_saved(message(chat_id=101), 101, episode.id, "resume")
 
         service.api.episodes.side_effect = MyShowsError
@@ -282,11 +284,14 @@ def test_finish_saved_episode_and_advance_queue(integration, action, monkeypatch
             callback = Obj(message=message(), from_user=Obj(id=100), answer=AsyncMock(),
                            data=f"sm:a:{view}:1:{card.id}:{suffix}")
             await bot_handlers.cb_someday(callback)
-            callback.message.delete.assert_awaited_once()
-            if action == "done":
-                service.api.mark.assert_awaited_once_with("test-token", 50, EPISODES[0])
-            else:
+            if action == "skipped":
+                callback.answer.assert_awaited_once()
+                callback.message.delete.assert_not_awaited()
                 service.api.mark.assert_not_awaited()
+                assert [entry.id for entry in get_someday_page(card.user_id, view, 1)[0]] == [card.id]
+                return
+            callback.message.delete.assert_awaited_once()
+            service.api.mark.assert_awaited_once_with("test-token", 50, EPISODES[0])
         assert "S01E02" in service.bot.send_message.call_args.args[1]
         assert get_someday_page(card.user_id, view, 1)[0] == []
 
