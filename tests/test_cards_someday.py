@@ -387,3 +387,26 @@ def test_empty_someday_page_returns_to_previous_page_without_deleting_list(tmp_p
     message.delete.assert_not_awaited()
     message.edit_text.assert_awaited_once()
     assert message.edit_text.await_args.args[0].startswith("<b>Someday</b>\n")
+
+def test_someday_series_are_last_across_pages(tmp_path):
+    init_engine(tmp_path / "bot.sqlite")
+    start = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    with session_scope() as session:
+        user = User(chat_id=300)
+        session.add(user)
+        session.flush()
+        user_id = user.id
+        for i, kind in enumerate(["link"] * 11 + ["myshows", "myshows_chat"]):
+            session.add(CardEntry(
+                user_id=user_id, source_key=f"test:{i}", kind=kind, title=f"Card {i}",
+                status="someday", someday_at=start + timedelta(days=i),
+            ))
+    view_id = start_someday_view(user_id)
+    cards, has_more = get_someday_page(user_id, view_id, 1)
+    assert [card.title for card in cards] == [f"Card {i}" for i in range(10, 0, -1)]
+    assert has_more and advance_someday_view(user_id, view_id, 1, cards[-1].id)
+    cards, has_more = get_someday_page(user_id, view_id, 2)
+    assert [card.title for card in cards] == ["Card 0", "Card 12", "Card 11"]
+    assert not has_more
+    text = bot_module._someday_text(2, cards, has_more)
+    assert text.index("Card 0") < text.index("Сериалы") < text.index("Card 12")
