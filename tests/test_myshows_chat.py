@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.methods import DeleteMessage
+from aiogram.methods import DeleteMessage, EditMessageReplyMarkup
 from cryptography.fernet import Fernet
 
 from rssbot.config import Settings
@@ -289,5 +289,48 @@ def test_finish_saved_episode_and_advance_queue(integration, action, monkeypatch
                 service.api.mark.assert_not_awaited()
         assert "S01E02" in service.bot.send_message.call_args.args[1]
         assert get_someday_page(card.user_id, view, 1)[0] == []
+
+    asyncio.run(scenario())
+
+def test_bulk_defers_existing_and_unannounced_series(integration):
+    service = integration
+
+    async def scenario():
+        await service.connect(message(), "viewer")
+        service.api.watching.return_value = [
+            SHOW, {**SHOW, "show": {"id": 60, "title": "New show"}},
+        ]
+        service.api.episodes.side_effect = lambda show_id: [
+            Episode(show_id, 1, 1, f"Episode {show_id}", AIRED),
+        ] if show_id == 60 else EPISODES
+        menu = message()
+        await service.apply_button(menu, "defer_all", [])
+        menu.answer.assert_awaited_once_with("Добавлено в Someday: 2. Открой /someday.")
+        await service.poll()
+        assert await service.sync(100, defer_all=True) == 0
+        with session_scope() as session:
+            saved = session.query(CardEntry).filter_by(status="someday").all()
+            assert {card.source_key for card in saved} == {"myshows-chat:50:1", "myshows-chat:60:60"}
+        service.bot.delete_message.assert_awaited_once_with(chat_id=100, message_id=10)
+        assert service.bot.send_message.await_count == 1
+        service.api.mark.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_refresh_replaces_card_that_telegram_cannot_edit(integration):
+    service = integration
+
+    async def scenario():
+        await service.connect(message(), "viewer")
+        service.bot.edit_message_reply_markup.side_effect = TelegramBadRequest(
+            method=EditMessageReplyMarkup(chat_id=100, message_id=10),
+            message="Bad Request: message to edit not found",
+        )
+        await service.apply_button(message(), "sync", [])
+        assert service.bot.send_message.await_count == 2
+        service.bot.delete_message.assert_awaited_once_with(chat_id=100, message_id=10)
+        with session_scope() as session:
+            assert session.get(MyShowsProgress, (100, 50)).message_id == 11
 
     asyncio.run(scenario())

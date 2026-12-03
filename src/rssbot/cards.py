@@ -6,7 +6,7 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, case, or_
 
 from .db import CardEntry, CardMessage, Feed, Item, SomedayView, User, session_scope
 from .youtube_transcribe import extract_video_id
@@ -14,6 +14,7 @@ from .myshows import FEED_TYPE as MYSHOWS_FEED_TYPE
 
 
 MYSHOWS_CHAT_CARD_KIND = "myshows_chat"
+SOMEDAY_SERIES_KINDS = {MYSHOWS_FEED_TYPE, MYSHOWS_CHAT_CARD_KIND}
 
 
 def video_preview_options(link: str) -> LinkPreviewOptions | None:
@@ -235,13 +236,18 @@ def get_someday_page(user_id: int, view_id: int, page: int) -> tuple[list[CardEn
             CardEntry.status == "someday",
             _at_or_before(top),
         )
+        section = case((CardEntry.kind.in_(SOMEDAY_SERIES_KINDS), 1), else_=0)
         anchor_id = view.anchors[page - 1]
         if anchor_id:
             anchor = session.get(CardEntry, anchor_id)
             if anchor is None or anchor.user_id != user_id:
                 return None
-            query = query.filter(_before(anchor))
-        rows = query.order_by(CardEntry.someday_at.desc(), CardEntry.id.desc()).limit(11).all()
+            anchor_section = int(anchor.kind in SOMEDAY_SERIES_KINDS)
+            query = query.filter(or_(
+                section > anchor_section,
+                and_(section == anchor_section, _before(anchor)),
+            ))
+        rows = query.order_by(section, CardEntry.someday_at.desc(), CardEntry.id.desc()).limit(11).all()
         return rows[:10], len(rows) > 10
 
 

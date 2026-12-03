@@ -32,6 +32,7 @@ from .db import Delivery, Feed, FeedBaseline, FeedRule, Item, MyShowsConnection,
 from .db import CardEntry, CardMessage, delete_feed_data
 from .cards import (
     MYSHOWS_CHAT_CARD_KIND,
+    SOMEDAY_SERIES_KINDS,
     advance_someday_view,
     choice_keyboard,
     choose_card,
@@ -1573,7 +1574,11 @@ def _someday_text(page: int, cards: list[CardEntry], has_more: bool) -> str:
     if not cards:
         return f"{heading}\nСписок пуст."
     lines = [heading]
+    series_heading = False
     for number, card in enumerate(cards, start=1):
+        if card.kind in SOMEDAY_SERIES_KINDS and not series_heading:
+            lines.extend(["", "<b>Сериалы</b>"])
+            series_heading = True
         link = (card.link or "").strip()
         title = linked_title(card.title[:160], link, card.duration_sec)
         lines.append(f"{number}. {title}")

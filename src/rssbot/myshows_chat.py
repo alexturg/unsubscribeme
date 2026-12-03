@@ -13,7 +13,7 @@ from weakref import WeakValueDictionary
 
 import aiohttp
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import (
     CallbackQuery, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message,
@@ -22,7 +22,7 @@ from cryptography.fernet import Fernet, InvalidToken
 
 from .config import Settings
 from .cards import MYSHOWS_CHAT_CARD_KIND, set_card_status
-from .db import CardEntry, Feed, MyShowsConnection, MyShowsProgress, User, session_scope
+from .db import CardEntry, Feed, MyShowsConnection, MyShowsProgress, Session, User, session_scope
 from .myshows import FEED_TYPE
 
 logger = logging.getLogger(__name__)
@@ -238,6 +238,7 @@ class MyShows:
             reply_markup=keyboard(
                 ("Заменить токен" if connection.token else "Добавить токен", "token"),
                 ("Отложенные", "later"),
+                ("Отложить все сериалы", "defer_all"),
                 ("Обновить очередь", "sync"),
                 ("Отключить MyShows", "disconnect"),
             ),
@@ -362,6 +363,12 @@ class MyShows:
             from .bot import open_someday
 
             await open_someday(message)
+        elif action == "defer_all":
+            count = await self.sync(chat_id, defer_all=True)
+            await message.answer(
+                f"Добавлено в Someday: {count}. Открой /someday."
+                if count else "Сейчас нет новых серий, которые можно отложить."
+            )
         elif action == "sync":
             await self.sync(chat_id, repeat_setup=True)
             await message.answer("Очередь MyShows обновлена.")
@@ -390,23 +397,27 @@ class MyShows:
             progress = session.get(MyShowsProgress, (chat_id, show_id))
             if progress is None or progress.notified_id != episode_id or progress.message_id != message.message_id:
                 return
-            user = session.query(User).filter_by(chat_id=chat_id).first()
-            if user is None:
-                user = User(chat_id=chat_id)
-                session.add(user)
-                session.flush()
-            source_key = f"myshows-chat:{show_id}:{episode_id}"
-            card = session.query(CardEntry).filter_by(user_id=user.id, source_key=source_key).first()
-            if card is None:
-                card = CardEntry(
-                    user_id=user.id, source_key=source_key, kind=MYSHOWS_CHAT_CARD_KIND,
-                    title=(message.text or "Серия MyShows")[:500],
-                    link=f"{BASE}/view/episode/{episode_id}/",
-                )
-                session.add(card)
-            set_card_status(card, "someday")
-            progress.message_id = progress.notified_id = None
+            self.save_for_someday(session, progress, episode_id, message.text or "Серия MyShows")
         await self.remove_episode_card(chat_id, message.message_id)
+
+    @staticmethod
+    def save_for_someday(session: Session, progress: MyShowsProgress, episode_id: int, title: str) -> None:
+        user = session.query(User).filter_by(chat_id=progress.chat_id).first()
+        if user is None:
+            user = User(chat_id=progress.chat_id)
+            session.add(user)
+            session.flush()
+        source_key = f"myshows-chat:{progress.show_id}:{episode_id}"
+        card = session.query(CardEntry).filter_by(user_id=user.id, source_key=source_key).first()
+        if card is None:
+            card = CardEntry(
+                user_id=user.id, source_key=source_key, kind=MYSHOWS_CHAT_CARD_KIND,
+                title=title[:500],
+                link=f"{BASE}/view/episode/{episode_id}/",
+            )
+            session.add(card)
+        set_card_status(card, "someday")
+        progress.message_id = progress.notified_id = None
 
     async def choose_saved(self, message: Message, actor_id: int, card_id: int, action: str) -> bool:
         if not self.owns(message, actor_id):
@@ -492,12 +503,12 @@ class MyShows:
 
     async def sync(
         self, chat_id: int, *, shows: list[dict] | None = None, repeat_setup: bool = False,
-        resume: tuple[int, int] | None = None,
-    ) -> None:
+        resume: tuple[int, int] | None = None, defer_all: bool = False,
+    ) -> int:
         with session_scope() as session:
             connection = session.get(MyShowsConnection, chat_id)
         if connection is None:
-            return
+            return 0
         if shows is None:
             shows = await self.api.watching(connection.login)
         active_ids = {show["show"]["id"] for show in shows}
@@ -514,27 +525,33 @@ class MyShows:
                 current = session.get(MyShowsProgress, (chat_id, row.show_id))
                 current.message_id = current.notified_id = current.setup_message_id = None
         if not shows:
-            return
+            return 0
         # Catalog notifications can continue if the recent activity endpoint is unavailable.
         try:
             recent = await self.api.recent_watches(connection.login)
         except MyShowsError:
             recent = set()
         failed = False
+        deferred_count = 0
         for row in shows:
             try:
                 if resume is not None and row["show"]["id"] != resume[0]:
                     continue
-                await self.sync_show(chat_id, row, recent, repeat_setup, resume[1] if resume else None)
+                deferred = await self.sync_show(
+                    chat_id, row, recent, repeat_setup,
+                    resume_card_id=resume[1] if resume else None, defer=defer_all,
+                )
+                deferred_count += bool(deferred)
             except MyShowsError:
                 failed = True
         if failed:
             raise MyShowsError
+        return deferred_count
 
     async def sync_show(
         self, chat_id: int, show: dict, recent: set[int], repeat_setup: bool,
-        resume_card_id: int | None = None,
-    ) -> None:
+        *, resume_card_id: int | None = None, defer: bool = False,
+    ) -> bool | None:
         show_id = show["show"]["id"]
         title = show["show"]["title"]
         with session_scope() as session:
@@ -605,17 +622,31 @@ class MyShows:
                 row.message_id = row.notified_id = None
         if episode is None:
             return
-        if episode.id == progress.notified_id:
-            if repeat_setup and progress.message_id is not None:
-                try:
-                    await self.bot.edit_message_reply_markup(
-                        chat_id=chat_id, message_id=progress.message_id,
-                        reply_markup=episode_keyboard(show_id, episode.id),
-                    )
-                except TelegramAPIError:
-                    pass
-            return
         card_title = f"{title} · {episode.position} · {episode.title}"
+        if defer:
+            with session_scope() as session:
+                row = session.get(MyShowsProgress, (chat_id, show_id))
+                old_message_id = row.message_id
+                self.save_for_someday(session, row, episode.id, card_title)
+            if old_message_id is not None:
+                await self.remove_episode_card(chat_id, old_message_id)
+            return True
+        if episode.id == progress.notified_id:
+            if not repeat_setup or progress.message_id is None:
+                return
+            try:
+                await self.bot.edit_message_reply_markup(
+                    chat_id=chat_id, message_id=progress.message_id,
+                    reply_markup=episode_keyboard(show_id, episode.id),
+                )
+                return
+            except TelegramBadRequest as exc:
+                description = exc.message.lower()
+                if "message is not modified" in description:
+                    return
+                if "message to edit not found" not in description and "message can't be edited" not in description:
+                    raise
+                await self.remove_episode_card(chat_id, progress.message_id)
         sent = await self.bot.send_message(
             chat_id, f'<a href="{BASE}/view/episode/{episode.id}/">{escape(card_title)}</a>',
             reply_markup=episode_keyboard(show_id, episode.id),
