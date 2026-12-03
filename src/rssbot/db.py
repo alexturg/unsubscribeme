@@ -60,15 +60,6 @@ class MyShowsProgress(Base):
     message_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
 
-class MyShowsDeferred(Base):
-    __tablename__ = "myshows_deferred"
-
-    chat_id: Mapped[int] = mapped_column(ForeignKey("myshows_connections.chat_id"), primary_key=True)
-    show_id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    episode_id: Mapped[int] = mapped_column(Integer, nullable=False)
-    title: Mapped[str] = mapped_column(Text, nullable=False)
-
-
 class Feed(Base):
     __tablename__ = "feeds"
 

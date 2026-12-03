@@ -13,6 +13,9 @@ from .youtube_transcribe import extract_video_id
 from .myshows import FEED_TYPE as MYSHOWS_FEED_TYPE
 
 
+MYSHOWS_CHAT_CARD_KIND = "myshows_chat"
+
+
 def video_preview_options(link: str) -> LinkPreviewOptions | None:
     """Request the video's preview explicitly, even when its URL is hidden in a title."""
     try:
@@ -159,6 +162,15 @@ def register_card_message(card_id: int, chat_id: int, message_id: int | None) ->
         session.add(CardMessage(card_id=card_id, chat_id=chat_id, message_id=message_id))
 
 
+def set_card_status(card: CardEntry, status: str) -> None:
+    now = datetime.now(timezone.utc)
+    card.status = status
+    card.status_source = "button"
+    card.chosen_at = now
+    if status == "someday":
+        card.someday_at = now
+
+
 def choose_card(chat_id: int, card_id: int, status: str) -> tuple[bool, list[int]]:
     if status not in {"done", "skipped", "someday"}:
         raise ValueError("Invalid card status")
@@ -167,12 +179,7 @@ def choose_card(chat_id: int, card_id: int, status: str) -> tuple[bool, list[int
         card = session.get(CardEntry, card_id)
         if user is None or card is None or card.user_id != user.id:
             return False, []
-        now = datetime.now(timezone.utc)
-        card.status = status
-        card.status_source = "button"
-        card.chosen_at = now
-        if status == "someday":
-            card.someday_at = now
+        set_card_status(card, status)
         message_ids = [
             row[0]
             for row in session.query(CardMessage.message_id)

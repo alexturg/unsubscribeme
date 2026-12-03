@@ -31,6 +31,7 @@ from .config import Settings
 from .db import Delivery, Feed, FeedBaseline, FeedRule, Item, MyShowsConnection, Session, User, session_scope
 from .db import CardEntry, CardMessage, delete_feed_data
 from .cards import (
+    MYSHOWS_CHAT_CARD_KIND,
     advance_someday_view,
     choice_keyboard,
     choose_card,
@@ -43,6 +44,8 @@ from .cards import (
     start_someday_view,
     video_preview_options,
 )
+from .myshows_chat import MyShows, MyShowsError as ChatMyShowsError, RejectedToken
+from cryptography.fernet import InvalidToken
 from .scheduler import BotScheduler, is_digest_source
 from .myshows import FEED_TYPE as MYSHOWS_FEED_TYPE, SOURCE_URL as MYSHOWS_SOURCE_URL, MyShowsError, card_episode
 from .digest_schedule import digest_day_label, parse_digest_day
@@ -82,14 +85,15 @@ router = Router()
 class BotDeps:
     settings: Settings
     scheduler: BotScheduler
+    myshows_chat: MyShows | None = None
 
 
 DEPS: Optional[BotDeps] = None
 
 
-def set_deps(settings: Settings, scheduler: BotScheduler) -> None:
+def set_deps(settings: Settings, scheduler: BotScheduler, myshows_chat: MyShows | None = None) -> None:
     global DEPS
-    DEPS = BotDeps(settings=settings, scheduler=scheduler)
+    DEPS = BotDeps(settings=settings, scheduler=scheduler, myshows_chat=myshows_chat)
 
 
 def _normalize_ics_url(url: str) -> str:
@@ -1540,6 +1544,10 @@ def _someday_markup(view_id: int, page: int, cards: list[CardEntry], has_more: b
             InlineKeyboardButton(text=f"✓ {number}", callback_data=f"sm:a:{view_id}:{page}:{card.id}:d"),
             InlineKeyboardButton(text=f"Skip {number}", callback_data=f"sm:a:{view_id}:{page}:{card.id}:s"),
         ]
+        if card.kind == MYSHOWS_CHAT_CARD_KIND:
+            row.append(InlineKeyboardButton(
+                text=f"Вернуть {number}", callback_data=f"sm:a:{view_id}:{page}:{card.id}:r",
+            ))
         if _single_http_link(card.link or ""):
             row.append(
                 InlineKeyboardButton(text=f"AI {number}", callback_data=f"sm:ai:{view_id}:{page}:{card.id}")
@@ -1601,14 +1609,18 @@ async def _show_someday_page(message: Message, user_id: int, view_id: int, page:
     return True
 
 
-@router.message(Command("someday"))
-async def cmd_someday(message: Message) -> None:
+async def open_someday(message: Message) -> bool:
     user_id = _ensure_user_id(message)
     if user_id is None:
         await message.answer("Доступ запрещён.")
-        return
+        return False
     view_id = start_someday_view(user_id)
-    if await _show_someday_page(message, user_id, view_id, 1, edit=False):
+    return await _show_someday_page(message, user_id, view_id, 1, edit=False)
+
+
+@router.message(Command("someday", "myshows_later"))
+async def cmd_someday(message: Message) -> None:
+    if await open_someday(message):
         try:
             await message.delete()
         except Exception as exc:
@@ -1671,7 +1683,7 @@ async def cb_someday(callback: CallbackQuery) -> None:
                     reply_markup=reply_markup,
                 )
 
-            if await _run_ai_summary(message.chat.id, link, None, _send_text):
+            if await _run_ai_summary(message.chat.id, link, None, _send_text) and card.kind != MYSHOWS_CHAT_CARD_KIND:
                 choose_card(message.chat.id, card_id, "done")
                 await _show_someday_page(message, user_id, view_id, page, edit=True)
             return
@@ -1685,13 +1697,29 @@ async def cb_someday(callback: CallbackQuery) -> None:
         elif action == "b" and len(parts) == 4:
             pass
         elif action == "a" and len(parts) == 6:
-            status = {"d": "done", "s": "skipped"}[parts[5]]
+            status = {"d": "done", "s": "skipped", "r": "resume"}[parts[5]]
             card_id = int(parts[4])
             current = get_someday_page(user_id, view_id, page)
-            if current is None or card_id not in {card.id for card in current[0]}:
+            card = next((entry for entry in current[0] if entry.id == card_id), None) if current else None
+            if card is None:
                 await callback.answer("Список изменился. Откройте /someday снова.", show_alert=True)
                 return
-            found, _ = choose_card(message.chat.id, card_id, status)
+            if card.kind == MYSHOWS_CHAT_CARD_KIND:
+                service = DEPS.myshows_chat
+                try:
+                    found = service is not None and await service.choose_saved(
+                        message, callback.from_user.id, card_id, status,
+                    )
+                except RejectedToken:
+                    await callback.answer("MyShows отклонил токен. Замени его через /myshows.", show_alert=True)
+                    return
+                except (ChatMyShowsError, InvalidToken):
+                    await callback.answer("Запрос MyShows не завершился. Можно повторить.", show_alert=True)
+                    return
+            elif status == "resume":
+                found = False
+            else:
+                found, _ = choose_card(message.chat.id, card_id, status)
             if not found:
                 await callback.answer("Запись недоступна.", show_alert=True)
                 return

@@ -9,7 +9,9 @@ from aiogram.methods import DeleteMessage
 from cryptography.fernet import Fernet
 
 from rssbot.config import Settings
-from rssbot.db import Feed, MyShowsConnection, MyShowsDeferred, MyShowsProgress, User, init_engine, session_scope
+from rssbot import bot as bot_handlers
+from rssbot.cards import choose_card, ensure_link_card, get_someday_page, start_someday_view
+from rssbot.db import CardEntry, Feed, MyShowsConnection, MyShowsProgress, User, init_engine, session_scope
 from rssbot.myshows import FEED_TYPE, SOURCE_URL
 from rssbot.myshows_chat import Episode, MyShows, MyShowsAPI, MyShowsError, RejectedToken, TokenStorageError
 
@@ -216,14 +218,14 @@ def test_sync_removes_watched_card_or_disables_button_if_deletion_is_refused(int
     asyncio.run(scenario())
 
 
-def test_deferred_episode_stays_hidden_until_resumed(integration):
+def test_episode_and_video_share_someday_and_episode_can_be_resumed(integration):
     service = integration
 
     async def scenario():
         await service.connect(message(), "viewer")
         await service.sync(100, repeat_setup=True)
         updated = service.bot.edit_message_reply_markup.call_args.kwargs["reply_markup"]
-        assert updated.inline_keyboard[1][0].text == "Отложить"
+        assert updated.inline_keyboard[1][0].text == "Someday"
 
         await service.apply_button(message(message_id=10, text="A & B · S01E01"), "later_card", ["50", "1"])
         service.bot.delete_message.assert_awaited_once_with(chat_id=100, message_id=10)
@@ -231,44 +233,61 @@ def test_deferred_episode_stays_hidden_until_resumed(integration):
         assert service.bot.send_message.await_count == 1
         service.api.mark.assert_not_awaited()
 
-        other_chat = message(chat_id=101)
-        await service.later(other_chat)
-        other_chat.answer.assert_awaited_once_with("Отложенных серий MyShows пока нет.")
-
-        listing = message(message_id=90)
-        await service.later(listing)
-        assert "A &amp; B · S01E01" in listing.answer.call_args.args[0]
-        markup = listing.answer.call_args.kwargs["reply_markup"]
-        assert markup.inline_keyboard[0][0].callback_data == "myshows-chat:resume:50:1"
+        video_id = ensure_link_card(100, 99, "https://youtu.be/dQw4w9WgXcQ", "Video")
+        assert choose_card(100, video_id, "someday")[0]
+        with session_scope() as session:
+            user_id = session.query(User).filter_by(chat_id=100).one().id
+        view = start_someday_view(user_id)
+        cards, has_more = get_someday_page(user_id, view, 1)
+        assert [card.title for card in cards] == ["Video", "A & B · S01E01"]
+        episode = cards[1]
+        markup = bot_handlers._someday_markup(view, 1, cards, has_more)
+        resume = f"sm:a:{view}:1:{episode.id}:r"
+        assert any(button.callback_data == resume for button in markup.inline_keyboard[1])
+        assert not await service.choose_saved(message(chat_id=101), 101, episode.id, "resume")
 
         service.api.episodes.side_effect = MyShowsError
         with pytest.raises(MyShowsError):
-            await service.apply_button(listing, "resume", ["50", "1"])
-        with session_scope() as session:
-            assert session.get(MyShowsDeferred, (100, 50)).episode_id == 1
+            await service.choose_saved(message(), 100, episode.id, "resume")
+        assert len(get_someday_page(user_id, view, 1)[0]) == 2
 
         service.api.episodes.side_effect = None
-        await service.apply_button(listing, "resume", ["50", "1"])
+        assert await service.choose_saved(message(), 100, episode.id, "resume")
         await service.poll()
         assert service.bot.send_message.await_count == 2
         assert "S01E01" in service.bot.send_message.call_args.args[1]
-        service.bot.delete_message.assert_awaited_with(chat_id=100, message_id=90)
-        with session_scope() as session:
-            assert session.get(MyShowsDeferred, (100, 50)) is None
+        assert [card.id for card in get_someday_page(user_id, view, 1)[0]] == [video_id]
 
     asyncio.run(scenario())
 
 
-def test_remote_watch_clears_deferred_episode(integration):
+@pytest.mark.parametrize("action", ["done", "skipped", "remote"])
+def test_finish_saved_episode_and_advance_queue(integration, action, monkeypatch):
     service = integration
+    monkeypatch.setattr(bot_handlers, "DEPS", Obj(settings=Obj(allowed_chat_ids=set), myshows_chat=service))
 
     async def scenario():
         await service.connect(message(), "viewer")
+        await service.save_token(message(), "test-token")
         await service.apply_button(message(message_id=10, text="S01E01"), "later_card", ["50", "1"])
-        service.api.recent_watches.return_value = {1}
-        await service.poll()
-        assert "S01E02" in service.bot.send_message.call_args.args[1]
         with session_scope() as session:
-            assert session.get(MyShowsDeferred, (100, 50)) is None
+            card = session.query(CardEntry).filter_by(status="someday").one()
+        view = start_someday_view(card.user_id)
+        if action == "remote":
+            service.api.recent_watches.return_value = {1}
+            await service.poll()
+            service.api.mark.assert_not_awaited()
+        else:
+            suffix = "d" if action == "done" else "s"
+            callback = Obj(message=message(), from_user=Obj(id=100), answer=AsyncMock(),
+                           data=f"sm:a:{view}:1:{card.id}:{suffix}")
+            await bot_handlers.cb_someday(callback)
+            callback.message.delete.assert_awaited_once()
+            if action == "done":
+                service.api.mark.assert_awaited_once_with("test-token", 50, EPISODES[0])
+            else:
+                service.api.mark.assert_not_awaited()
+        assert "S01E02" in service.bot.send_message.call_args.args[1]
+        assert get_someday_page(card.user_id, view, 1)[0] == []
 
     asyncio.run(scenario())
