@@ -4,12 +4,16 @@ from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock
 
 import pytest
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import DeleteMessage
 from cryptography.fernet import Fernet
 
 from rssbot.config import Settings
-from rssbot.db import Feed, MyShowsConnection, MyShowsProgress, User, init_engine, session_scope
+from rssbot import bot as bot_handlers
+from rssbot.cards import choose_card, ensure_link_card, get_someday_page, start_someday_view
+from rssbot.db import CardEntry, Feed, MyShowsConnection, MyShowsProgress, User, init_engine, session_scope
 from rssbot.myshows import FEED_TYPE, SOURCE_URL
-from rssbot.myshows_chat import Episode, MyShows, MyShowsAPI, RejectedToken, TokenStorageError
+from rssbot.myshows_chat import Episode, MyShows, MyShowsAPI, MyShowsError, RejectedToken, TokenStorageError
 
 
 AIRED = datetime(2000, 1, 1, tzinfo=timezone.utc)
@@ -21,7 +25,7 @@ EPISODES = [Episode(i, 1, i, f"Name {i}", AIRED) for i in range(1, 4)]
 def integration(tmp_path):
     init_engine(tmp_path / "bot.sqlite")
     send = AsyncMock(side_effect=[Obj(message_id=i) for i in range(10, 50)])
-    bot = Obj(send_message=send, edit_message_reply_markup=AsyncMock())
+    bot = Obj(send_message=send, edit_message_reply_markup=AsyncMock(), delete_message=AsyncMock())
     settings = Settings(
         TELEGRAM_BOT_TOKEN="123456:TEST_ONLY_NO_NETWORK",
         MYSHOWS_TOKEN_KEY=Fernet.generate_key().decode(),
@@ -67,8 +71,13 @@ def test_one_card_at_a_time_and_remote_failure_is_retryable(integration):
         with session_scope() as session:
             assert session.get(MyShowsProgress, (100, 50)).notified_id == 1
 
+        service.bot.delete_message.assert_not_awaited()
+
         service.api.mark.side_effect = None
-        await service.mark_watched(message(message_id=10), connection, 50, 1)
+        card = message(message_id=10)
+        await service.mark_watched(card, connection, 50, 1)
+        service.bot.delete_message.assert_awaited_once_with(chat_id=100, message_id=10)
+        card.answer.assert_not_awaited()
         assert service.api.mark.call_args.args == (token, 50, EPISODES[0])
         assert "S01E02" in service.bot.send_message.call_args.args[1]
         await service.mark_watched(message(message_id=10), connection, 50, 1)
@@ -190,3 +199,95 @@ def test_chat_setup_disables_only_legacy_myshows_feed(integration):
     with session_scope() as session:
         assert session.query(Feed).filter_by(type=FEED_TYPE).one().enabled is False
         assert session.query(Feed).filter_by(type="event_ics").one().enabled is True
+
+
+def test_sync_removes_watched_card_or_disables_button_if_deletion_is_refused(integration):
+    service = integration
+    service.bot.delete_message.side_effect = TelegramBadRequest(
+        method=DeleteMessage(chat_id=100, message_id=10), message="message can't be deleted"
+    )
+
+    async def scenario():
+        await service.connect(message(), "viewer")
+        service.api.recent_watches.return_value = {1}
+        await service.sync(100)
+        service.bot.delete_message.assert_awaited_once_with(chat_id=100, message_id=10)
+        service.bot.edit_message_reply_markup.assert_awaited_once_with(chat_id=100, message_id=10)
+        assert "S01E02" in service.bot.send_message.call_args.args[1]
+
+    asyncio.run(scenario())
+
+
+def test_episode_and_video_share_someday_and_episode_can_be_resumed(integration):
+    service = integration
+
+    async def scenario():
+        await service.connect(message(), "viewer")
+        await service.sync(100, repeat_setup=True)
+        updated = service.bot.edit_message_reply_markup.call_args.kwargs["reply_markup"]
+        assert updated.inline_keyboard[1][0].text == "Someday"
+
+        await service.apply_button(message(message_id=10, text="A & B · S01E01"), "later_card", ["50", "1"])
+        service.bot.delete_message.assert_awaited_once_with(chat_id=100, message_id=10)
+        await service.poll()
+        assert service.bot.send_message.await_count == 1
+        service.api.mark.assert_not_awaited()
+
+        video_id = ensure_link_card(100, 99, "https://youtu.be/dQw4w9WgXcQ", "Video")
+        assert choose_card(100, video_id, "someday")[0]
+        with session_scope() as session:
+            user_id = session.query(User).filter_by(chat_id=100).one().id
+        view = start_someday_view(user_id)
+        cards, has_more = get_someday_page(user_id, view, 1)
+        assert [card.title for card in cards] == ["Video", "A & B · S01E01"]
+        episode = cards[1]
+        markup = bot_handlers._someday_markup(view, 1, cards, has_more)
+        resume = f"sm:a:{view}:1:{episode.id}:r"
+        assert any(button.callback_data == resume for button in markup.inline_keyboard[1])
+        assert not await service.choose_saved(message(chat_id=101), 101, episode.id, "resume")
+
+        service.api.episodes.side_effect = MyShowsError
+        with pytest.raises(MyShowsError):
+            await service.choose_saved(message(), 100, episode.id, "resume")
+        assert len(get_someday_page(user_id, view, 1)[0]) == 2
+
+        service.api.episodes.side_effect = None
+        assert await service.choose_saved(message(), 100, episode.id, "resume")
+        await service.poll()
+        assert service.bot.send_message.await_count == 2
+        assert "S01E01" in service.bot.send_message.call_args.args[1]
+        assert [card.id for card in get_someday_page(user_id, view, 1)[0]] == [video_id]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("action", ["done", "skipped", "remote"])
+def test_finish_saved_episode_and_advance_queue(integration, action, monkeypatch):
+    service = integration
+    monkeypatch.setattr(bot_handlers, "DEPS", Obj(settings=Obj(allowed_chat_ids=set), myshows_chat=service))
+
+    async def scenario():
+        await service.connect(message(), "viewer")
+        await service.save_token(message(), "test-token")
+        await service.apply_button(message(message_id=10, text="S01E01"), "later_card", ["50", "1"])
+        with session_scope() as session:
+            card = session.query(CardEntry).filter_by(status="someday").one()
+        view = start_someday_view(card.user_id)
+        if action == "remote":
+            service.api.recent_watches.return_value = {1}
+            await service.poll()
+            service.api.mark.assert_not_awaited()
+        else:
+            suffix = "d" if action == "done" else "s"
+            callback = Obj(message=message(), from_user=Obj(id=100), answer=AsyncMock(),
+                           data=f"sm:a:{view}:1:{card.id}:{suffix}")
+            await bot_handlers.cb_someday(callback)
+            callback.message.delete.assert_awaited_once()
+            if action == "done":
+                service.api.mark.assert_awaited_once_with("test-token", 50, EPISODES[0])
+            else:
+                service.api.mark.assert_not_awaited()
+        assert "S01E02" in service.bot.send_message.call_args.args[1]
+        assert get_someday_page(card.user_id, view, 1)[0] == []
+
+    asyncio.run(scenario())

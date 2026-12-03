@@ -21,7 +21,8 @@ from aiogram.types import (
 from cryptography.fernet import Fernet, InvalidToken
 
 from .config import Settings
-from .db import Feed, MyShowsConnection, MyShowsProgress, User, session_scope
+from .cards import MYSHOWS_CHAT_CARD_KIND, set_card_status
+from .db import CardEntry, Feed, MyShowsConnection, MyShowsProgress, User, session_scope
 from .myshows import FEED_TYPE
 
 logger = logging.getLogger(__name__)
@@ -144,6 +145,13 @@ def keyboard(*buttons: tuple[str, str]) -> InlineKeyboardMarkup:
     ])
 
 
+def episode_keyboard(show_id: int, episode_id: int) -> InlineKeyboardMarkup:
+    return keyboard(
+        ("✓ Просмотрено", f"watched:{show_id}:{episode_id}"),
+        ("Someday", f"later_card:{show_id}:{episode_id}"),
+    )
+
+
 def next_episode(
     episodes: list[Episode], after: tuple[int, int], now: datetime,
 ) -> Episode | None:
@@ -229,6 +237,7 @@ class MyShows:
             + ("Токен сохранён." if connection.token else "Включены уведомления. Можно добавить токен для галочек в MyShows."),
             reply_markup=keyboard(
                 ("Заменить токен" if connection.token else "Добавить токен", "token"),
+                ("Отложенные", "later"),
                 ("Обновить очередь", "sync"),
                 ("Отключить MyShows", "disconnect"),
             ),
@@ -349,10 +358,17 @@ class MyShows:
             for message_id in message_ids:
                 await self.clear_card(chat_id, message_id)
             await message.answer("MyShows отключён.")
+        elif action == "later":
+            from .bot import open_someday
+
+            await open_someday(message)
         elif action == "sync":
             await self.sync(chat_id, repeat_setup=True)
             await message.answer("Очередь MyShows обновлена.")
-        elif action in {"start", "choose", "watched"} and args and all(arg.isdecimal() for arg in args):
+        elif (
+            action in {"start", "choose", "watched", "later_card"}
+            and args and all(arg.isdecimal() for arg in args)
+        ):
             show_id = int(args[0])
             if action in {"choose", "start"}:
                 with session_scope() as session:
@@ -365,6 +381,77 @@ class MyShows:
                 await self.set_start(message, show_id, f"S{args[1]}E{args[2]}")
             elif action == "watched" and len(args) == 2:
                 await self.mark_watched(message, connection, show_id, int(args[1]))
+            elif action == "later_card" and len(args) == 2:
+                await self.defer_card(message, show_id, int(args[1]))
+
+    async def defer_card(self, message: Message, show_id: int, episode_id: int) -> None:
+        chat_id = message.chat.id
+        with session_scope() as session:
+            progress = session.get(MyShowsProgress, (chat_id, show_id))
+            if progress is None or progress.notified_id != episode_id or progress.message_id != message.message_id:
+                return
+            user = session.query(User).filter_by(chat_id=chat_id).first()
+            if user is None:
+                user = User(chat_id=chat_id)
+                session.add(user)
+                session.flush()
+            source_key = f"myshows-chat:{show_id}:{episode_id}"
+            card = session.query(CardEntry).filter_by(user_id=user.id, source_key=source_key).first()
+            if card is None:
+                card = CardEntry(
+                    user_id=user.id, source_key=source_key, kind=MYSHOWS_CHAT_CARD_KIND,
+                    title=(message.text or "Серия MyShows")[:500],
+                    link=f"{BASE}/view/episode/{episode_id}/",
+                )
+                session.add(card)
+            set_card_status(card, "someday")
+            progress.message_id = progress.notified_id = None
+        await self.remove_episode_card(chat_id, message.message_id)
+
+    async def choose_saved(self, message: Message, actor_id: int, card_id: int, action: str) -> bool:
+        if not self.owns(message, actor_id):
+            return False
+        chat_id = message.chat.id
+        async with self.lock(chat_id):
+            with session_scope() as session:
+                card = session.query(CardEntry).join(User, User.id == CardEntry.user_id).filter(
+                    User.chat_id == chat_id, CardEntry.id == card_id,
+                    CardEntry.kind == MYSHOWS_CHAT_CARD_KIND, CardEntry.status == "someday",
+                ).first()
+                connection = session.get(MyShowsConnection, chat_id)
+            if card is None:
+                return False
+            _, show_id, episode_id = card.source_key.split(":")
+            show_id, episode_id = int(show_id), int(episode_id)
+            if action == "resume":
+                if connection is None:
+                    return False
+                await self.sync(chat_id, resume=(show_id, card.id))
+                with session_scope() as session:
+                    return session.get(CardEntry, card.id).status != "someday"
+            if connection is None and action == "done":
+                return False
+            episode = None
+            if connection is not None:
+                episodes = await self.api.episodes(show_id)
+                episode = next((entry for entry in episodes if entry.id == episode_id), None)
+            if action == "done":
+                if episode is None:
+                    return False
+                await self.send_watch(connection, show_id, episode)
+            with session_scope() as session:
+                set_card_status(session.get(CardEntry, card.id), action)
+                progress = session.get(MyShowsProgress, (chat_id, show_id))
+                if episode is not None and progress is not None and progress.season is not None:
+                    position = (episode.season, episode.number)
+                    if position > (progress.season, progress.number):
+                        progress.season, progress.number = position
+            if connection is not None:
+                try:
+                    await self.sync(chat_id)
+                except (MyShowsError, TelegramAPIError):
+                    logger.warning("MyShows queue refresh failed after Someday action for chat %s", chat_id)
+            return True
 
     async def set_start(self, message: Message, show_id: int, value: str) -> None:
         match = POSITION.fullmatch(value)
@@ -405,6 +492,7 @@ class MyShows:
 
     async def sync(
         self, chat_id: int, *, shows: list[dict] | None = None, repeat_setup: bool = False,
+        resume: tuple[int, int] | None = None,
     ) -> None:
         with session_scope() as session:
             connection = session.get(MyShowsConnection, chat_id)
@@ -435,13 +523,18 @@ class MyShows:
         failed = False
         for row in shows:
             try:
-                await self.sync_show(chat_id, row, recent, repeat_setup)
+                if resume is not None and row["show"]["id"] != resume[0]:
+                    continue
+                await self.sync_show(chat_id, row, recent, repeat_setup, resume[1] if resume else None)
             except MyShowsError:
                 failed = True
         if failed:
             raise MyShowsError
 
-    async def sync_show(self, chat_id: int, show: dict, recent: set[int], repeat_setup: bool) -> None:
+    async def sync_show(
+        self, chat_id: int, show: dict, recent: set[int], repeat_setup: bool,
+        resume_card_id: int | None = None,
+    ) -> None:
         show_id = show["show"]["id"]
         title = show["show"]["title"]
         with session_scope() as session:
@@ -484,28 +577,73 @@ class MyShows:
                 row = session.get(MyShowsProgress, (chat_id, show_id))
                 row.season, row.number = after
         episode = next_episode(episodes, after, datetime.now(timezone.utc))
+        with session_scope() as session:
+            saved = session.query(CardEntry).join(User, User.id == CardEntry.user_id).filter(
+                User.chat_id == chat_id, CardEntry.kind == MYSHOWS_CHAT_CARD_KIND,
+                CardEntry.status == "someday", CardEntry.source_key.startswith(f"myshows-chat:{show_id}:"),
+            ).all()
+            positions = {entry.id: (entry.season, entry.number) for entry in episodes}
+            pending = []
+            for card in saved:
+                episode_id = int(card.source_key.rsplit(":", 1)[1])
+                if episode_id in positions and positions[episode_id] <= after:
+                    set_card_status(card, "done")
+                else:
+                    pending.append(card.id)
+        if pending and resume_card_id not in pending:
+            return
         if progress.message_id is not None and (episode is None or episode.id != progress.notified_id):
-            await self.clear_card(chat_id, progress.message_id)
+            if any(
+                entry.id == progress.notified_id and (entry.season, entry.number) <= after
+                for entry in episodes
+            ):
+                await self.remove_episode_card(chat_id, progress.message_id)
+            else:
+                await self.clear_card(chat_id, progress.message_id)
             with session_scope() as session:
                 row = session.get(MyShowsProgress, (chat_id, show_id))
                 row.message_id = row.notified_id = None
-        if episode is None or episode.id == progress.notified_id:
+        if episode is None:
+            return
+        if episode.id == progress.notified_id:
+            if repeat_setup and progress.message_id is not None:
+                try:
+                    await self.bot.edit_message_reply_markup(
+                        chat_id=chat_id, message_id=progress.message_id,
+                        reply_markup=episode_keyboard(show_id, episode.id),
+                    )
+                except TelegramAPIError:
+                    pass
             return
         card_title = f"{title} · {episode.position} · {episode.title}"
         sent = await self.bot.send_message(
             chat_id, f'<a href="{BASE}/view/episode/{episode.id}/">{escape(card_title)}</a>',
-            reply_markup=keyboard(("✓ Просмотрено", f"watched:{show_id}:{episode.id}")),
+            reply_markup=episode_keyboard(show_id, episode.id),
             link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
         with session_scope() as session:
             row = session.get(MyShowsProgress, (chat_id, show_id))
             row.message_id, row.notified_id = sent.message_id, episode.id
+            if resume_card_id in pending:
+                session.get(CardEntry, resume_card_id).status = None
 
     async def clear_card(self, chat_id: int, message_id: int) -> None:
         try:
             await self.bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id)
         except TelegramAPIError:
             pass
+
+    async def remove_episode_card(self, chat_id: int, message_id: int) -> None:
+        try:
+            await self.bot.delete_message(chat_id=chat_id, message_id=message_id)
+        except TelegramAPIError:
+            # Telegram may refuse to delete older messages.
+            await self.clear_card(chat_id, message_id)
+
+    async def send_watch(self, connection: MyShowsConnection, show_id: int, episode: Episode) -> None:
+        if connection.token:
+            token = self.token_cipher().decrypt(connection.token.encode("ascii")).decode("ascii")
+            await self.api.mark(token, show_id, episode)
 
     async def mark_watched(
         self, message: Message, connection: MyShowsConnection, show_id: int, episode_id: int,
@@ -523,14 +661,10 @@ class MyShows:
         episode = next((episode for episode in episodes if episode.id == episode_id), None)
         if episode is None or (episode.season, episode.number) <= (row.season, row.number):
             return
-        if connection.token:
-            token = self.token_cipher().decrypt(connection.token.encode("ascii")).decode("ascii")
-            await self.api.mark(token, show_id, episode)
+        await self.send_watch(connection, show_id, episode)
         with session_scope() as session:
             row = session.get(MyShowsProgress, (chat_id, show_id))
             row.season, row.number = episode.season, episode.number
             row.message_id = row.notified_id = None
-        await self.clear_card(chat_id, message.message_id)
-        if connection.token:
-            await message.answer("Отметка отправлена в MyShows. Подтверждение зависит от настроек автоотметок.")
+        await self.remove_episode_card(chat_id, message.message_id)
         await self.sync(chat_id, shows=shows)

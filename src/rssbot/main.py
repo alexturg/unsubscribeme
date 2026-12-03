@@ -33,9 +33,8 @@ async def app() -> None:
     dp = Dispatcher()
 
     scheduler = BotScheduler(bot, settings)
-    set_deps(settings, scheduler)
-
     myshows = MyShows(bot, settings)
+    set_deps(settings, scheduler, myshows)
     dp.include_router(myshows.router)
     dp.include_router(router)
 
